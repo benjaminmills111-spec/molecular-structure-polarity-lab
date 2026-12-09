@@ -1,0 +1,20 @@
+{
+  "name": "molecular-structure-polarity-lab",
+  "private": true,
+  "version": "1.0.0",
+  "description": "3D molecular structure and polarity lab for high school / AP Chemistry (PhysicsGraph)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.0"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  }
+}

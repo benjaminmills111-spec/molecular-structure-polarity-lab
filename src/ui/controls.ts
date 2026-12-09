@@ -1,0 +1,1075 @@
+import {
+  COMMON_ELEMENTS,
+  ELEMENT_LIST,
+  ELEMENTS,
+} from '../data/elements'
+import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
+import {
+  bondLengthReport,
+  builderStericCount,
+  MAX_CENTRAL_LONE_PAIRS,
+  MAX_STERIC_NUMBER,
+  type BuilderPaletteTarget,
+  type BuilderTool,
+} from '../model/builder'
+import { stericSummary, suggestVsepr } from '../model/builderSmart'
+import type { ResolvedMolecule } from '../model/geometry'
+import { formatAngleList, measuredAngles } from '../model/geometry'
+import type { InteractionResult } from '../model/interaction'
+import type { PolarityResult } from '../model/polarity'
+import {
+  isBuilderMode,
+  isInducedMode,
+  isVisualizerMode,
+  topTabForMode,
+  type LabMode,
+  type LabState,
+  type MoleculeOrientation,
+  type OverlayState,
+  type Representation,
+  type TopTab,
+  VISUALIZER_MODES,
+} from '../model/types'
+
+export interface ControlHandlers {
+  onMolecule: (id: string) => void
+  onMoleculeB: (id: string) => void
+  onSeparation: (value: number) => void
+  onOrient: (
+    which: 'A' | 'B',
+    axis: keyof MoleculeOrientation,
+    value: number,
+  ) => void
+  onMode: (mode: LabMode) => void
+  onTopTab: (tab: TopTab) => void
+  onRepresentation: (rep: Representation) => void
+  onOverlay: (key: keyof OverlayState, value: boolean) => void
+  onCloudOpacity: (value: number) => void
+  onSelectAtom: (side: 'A' | 'B', index: number) => void
+  onBuilderTool: (tool: BuilderTool) => void
+  onBuilderPaletteTarget: (target: BuilderPaletteTarget) => void
+  onBuilderElement: (element: string) => void
+  onBuilderAddSubstituent: () => void
+  onBuilderLonePairs: (count: number) => void
+  onBuilderBondOrder: (order: 1 | 2 | 3) => void
+  onBuilderClear: () => void
+  onBuilderSnapBond: (bondIndex: number) => void
+  onBuilderSetBondOrder: (bondIndex: number, order: 1 | 2 | 3) => void
+  onBuilderSnapVsepr: () => void
+  onBuilderUndo: () => void
+  onBuilderRedo: () => void
+  onBuilderLoadVisualizer: () => void
+  onBuilderLoadInduced: () => void
+}
+
+const MODE_LABELS: Record<LabMode, string> = {
+  geometry: 'Geometry',
+  bonds: 'Bonds',
+  polarity: 'Polarity',
+  explore: 'Explore',
+  induced: 'Induced Dipole',
+  builder: 'Molecule Builder',
+}
+
+const TOP_TAB_ORDER: TopTab[] = ['visualizer', 'induced', 'builder']
+
+const TOP_TAB_LABELS: Record<TopTab, string> = {
+  visualizer: 'Molecule Visualizer',
+  induced: 'Induced Dipole',
+  builder: 'Molecule Builder',
+}
+
+const OVERLAY_META: { key: keyof OverlayState; label: string; modes: LabMode[] }[] =
+  [
+    { key: 'bondAngles', label: 'Bond angles', modes: ['geometry', 'explore', 'builder'] },
+    {
+      key: 'lonePairs',
+      label: 'Lone pairs',
+      modes: ['geometry', 'explore', 'polarity', 'builder'],
+    },
+    {
+      key: 'bondLengths',
+      label: 'Bond lengths',
+      modes: ['bonds', 'explore', 'builder'],
+    },
+    {
+      key: 'enColors',
+      label: 'EN coloring',
+      modes: ['polarity', 'explore', 'induced', 'builder'],
+    },
+    {
+      key: 'netDipole',
+      label: 'Net dipole',
+      modes: ['polarity', 'explore', 'induced', 'builder'],
+    },
+  ]
+
+const TOOL_META: { id: BuilderTool; label: string; hint: string }[] = [
+  {
+    id: 'substituent',
+    label: 'Add substituent',
+    hint: 'Click empty space (or the Add button) to attach a substituent to the central atom',
+  },
+  { id: 'move', label: 'Move', hint: 'Drag substituents around the central atom' },
+  {
+    id: 'delete',
+    label: 'Delete',
+    hint: 'Click a substituent to remove it (clicking the center clears the molecule)',
+  },
+]
+
+function formatMass(mass: number): string {
+  return mass >= 10 ? mass.toFixed(2) : mass.toFixed(3)
+}
+
+function periodicTileHtml(element: string, en: number): string {
+  const info = ELEMENTS[element]
+  const color = info?.color ?? 0xcccccc
+  const hex = `#${color.toString(16).padStart(6, '0')}`
+  const num = info?.atomicNumber ?? '—'
+  const name = info?.name ?? element
+  const mass = info ? formatMass(info.atomicMass) : '—'
+  return `
+    <div class="pt-tile" style="--pt-color:${hex}">
+      <span class="pt-num">${num}</span>
+      <span class="pt-sym">${element}</span>
+      <span class="pt-name">${name}</span>
+      <span class="pt-meta">EN ${en.toFixed(2)}</span>
+      <span class="pt-meta">${mass} u</span>
+    </div>`
+}
+
+function moleculeOptions(
+  selectedId: string,
+  custom?: { formula: string; name: string } | null,
+): string {
+  const customOpt = custom
+    ? `<optgroup label="From builder"><option value="custom" ${
+        selectedId === 'custom' ? 'selected' : ''
+      }>${custom.formula} — ${custom.name}</option></optgroup>`
+    : ''
+  return (
+    customOpt +
+    MOLECULE_GROUPS.map(
+      (g) => `
+    <optgroup label="${g.label}">
+      ${g.ids
+        .map((id) => {
+          const m = MOLECULES.find((x) => x.id === id)!
+          return `<option value="${m.id}" ${m.id === selectedId ? 'selected' : ''}>${m.formula} — ${m.name}</option>`
+        })
+        .join('')}
+    </optgroup>`,
+    ).join('')
+  )
+}
+
+function angleSlider(
+  id: string,
+  label: string,
+  value: number,
+  aria: string,
+): string {
+  return `
+    <label class="field slider-field compact">
+      <span class="field-label">${label} <strong id="${id}-readout">${Math.round(value)}°</strong></span>
+      <input id="${id}" type="range" min="0" max="360" step="5" value="${value}" aria-label="${aria}" />
+    </label>`
+}
+
+function orientCard(
+  title: string,
+  which: 'A' | 'B',
+  orient: MoleculeOrientation,
+): string {
+  const prefix = which === 'A' ? 'orient-a' : 'orient-b'
+  return `
+    <div class="orient-card">
+      <h3>${title}</h3>
+      ${angleSlider(`${prefix}-x`, 'Tip forward / back', orient.x, `${title} tip forward or back`)}
+      ${angleSlider(`${prefix}-y`, 'Turn left / right', orient.y, `${title} turn left or right`)}
+      ${angleSlider(`${prefix}-z`, 'Roll sideways', orient.z, `${title} roll sideways`)}
+    </div>`
+}
+
+/** Survives panel re-renders so typing isn't wiped when an element is picked. */
+let paletteSearchQuery = ''
+
+/** Alternate spellings / nicknames → canonical lowercase name tokens. */
+const NAME_ALIASES: Record<string, string[]> = {
+  aluminum: ['aluminium'],
+  aluminium: ['aluminum'],
+  sulfur: ['sulphur'],
+  sulphur: ['sulfur'],
+  cesium: ['caesium'],
+  caesium: ['cesium'],
+}
+
+function normalizeSearch(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]/g, '')
+}
+
+/** Higher score = better match. 0 = no match. */
+function scoreElementMatch(
+  symbol: string,
+  name: string,
+  z: number,
+  query: string,
+): number {
+  const q = normalizeSearch(query)
+  if (!q) return 0
+  const sym = symbol.toLowerCase()
+  const nm = name.toLowerCase()
+  const nmKey = normalizeSearch(name)
+  const zStr = String(z)
+
+  if (sym === q) return 1000
+  if (nmKey === q || nm === q) return 900
+  if (zStr === q) return 850
+
+  const aliases = NAME_ALIASES[q] ?? []
+  for (const a of aliases) {
+    if (nmKey === normalizeSearch(a) || nm.includes(a)) return 880
+  }
+  for (const [alias, targets] of Object.entries(NAME_ALIASES)) {
+    if (targets.some((t) => normalizeSearch(t) === nmKey) && q === alias) {
+      return 880
+    }
+    if (nmKey === normalizeSearch(alias) && targets.includes(q)) return 880
+  }
+
+  if (sym.startsWith(q)) return 700 + (3 - sym.length)
+  if (nmKey.startsWith(q) || nm.startsWith(q)) return 600
+  if (nmKey.includes(q) || nm.includes(q)) return 400
+  if (zStr.startsWith(q)) return 300
+  // Fuzzy: query letters appear in order inside the name (e.g. "mgne" → manganese)
+  if (q.length >= 2 && fuzzySubsequence(q, nmKey)) return 200
+  return 0
+}
+
+function fuzzySubsequence(query: string, text: string): boolean {
+  let i = 0
+  for (const ch of text) {
+    if (ch === query[i]) i++
+    if (i >= query.length) return true
+  }
+  return false
+}
+
+function searchElements(query: string): { symbol: string; score: number }[] {
+  const q = query.trim()
+  if (!q) return []
+  const hits: { symbol: string; score: number }[] = []
+  for (const e of ELEMENT_LIST) {
+    const score = scoreElementMatch(e.symbol, e.name, e.atomicNumber, q)
+    if (score > 0) hits.push({ symbol: e.symbol, score })
+  }
+  hits.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol))
+  return hits
+}
+
+function elementButton(
+  el: string,
+  selected: string,
+  opts: { compact?: boolean; row?: number; col?: number } = {},
+): string {
+  const info = ELEMENTS[el]
+  if (!info) return ''
+  const hex = `#${info.color.toString(16).padStart(6, '0')}`
+  const title = `${info.name} (${info.symbol}) · Z ${info.atomicNumber} · EN ${info.en || '—'}`
+  const col = opts.col ?? info.xpos
+  const row = opts.row ?? info.ypos
+  const gridStyle = opts.compact
+    ? `--pt-color:${hex}`
+    : `--pt-color:${hex}; grid-column:${col}; grid-row:${row}`
+  return `
+    <button type="button"
+      class="palette-tile ${opts.compact ? 'compact' : ''} ${el === selected ? 'active' : ''}"
+      data-element="${el}"
+      data-name="${info.name.toLowerCase()}"
+      data-symbol="${info.symbol.toLowerCase()}"
+      data-z="${info.atomicNumber}"
+      style="${gridStyle}"
+      title="${title}"
+      aria-label="${title}">
+      <span class="palette-num">${info.atomicNumber}</span>
+      <span class="palette-sym">${el}</span>
+    </button>`
+}
+
+function searchResultButton(el: string, selected: string): string {
+  const info = ELEMENTS[el]
+  if (!info) return ''
+  const hex = `#${info.color.toString(16).padStart(6, '0')}`
+  return `
+    <button type="button" class="search-result ${el === selected ? 'active' : ''}"
+      data-element="${el}" style="--pt-color:${hex}">
+      <span class="search-result-sym">${info.symbol}</span>
+      <span class="search-result-meta">
+        <strong>${info.name}</strong>
+        <span>Z ${info.atomicNumber}${info.en ? ` · EN ${info.en}` : ''}</span>
+      </span>
+    </button>`
+}
+
+function paletteHtml(selected: string): string {
+  const selectedInfo = ELEMENTS[selected]
+  const selectedHex = selectedInfo
+    ? `#${selectedInfo.color.toString(16).padStart(6, '0')}`
+    : '#1a7a6d'
+  const main = ELEMENT_LIST.filter((e) => e.ypos >= 1 && e.ypos <= 7)
+    .map((e) => elementButton(e.symbol, selected))
+    .join('')
+  // f-block rows sit in their own 18-col grid (visual rows 1–2)
+  const fblock = ELEMENT_LIST.filter((e) => e.ypos >= 9)
+    .map((e) =>
+      elementButton(e.symbol, selected, {
+        row: e.ypos === 9 ? 1 : 2,
+        col: e.xpos,
+      }),
+    )
+    .join('')
+  const commons = COMMON_ELEMENTS.filter((el) => ELEMENTS[el])
+    .map((el) => elementButton(el, selected, { compact: true }))
+    .join('')
+
+  const escapedQuery = paletteSearchQuery
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+
+  return `
+    <div class="builder-selected" style="--pt-color:${selectedHex}">
+      <span class="builder-selected-label">Selected</span>
+      <strong class="builder-selected-sym">${selected}</strong>
+      <span class="builder-selected-name">${selectedInfo?.name ?? selected}</span>
+    </div>
+    <div class="builder-quick">
+      <span class="field-label">Common</span>
+      <div class="builder-quick-row" role="listbox" aria-label="Common elements">
+        ${commons}
+      </div>
+    </div>
+    <label class="field palette-search-field">
+      <span class="field-label">Find element</span>
+      <div class="palette-search-row">
+        <input id="palette-search" type="search" value="${escapedQuery}"
+          placeholder="Fe, iron, 26…" autocomplete="off" spellcheck="false"
+          aria-label="Search periodic table" aria-controls="palette-search-results" />
+        <button type="button" class="palette-search-clear" id="palette-search-clear"
+          title="Clear search" aria-label="Clear search" ${paletteSearchQuery ? '' : 'hidden'}>×</button>
+      </div>
+      <p class="help palette-search-hint">Type a symbol, name, or atomic number. Press Enter to pick the top match.</p>
+    </label>
+    <div id="palette-search-results" class="palette-search-results" hidden></div>
+    <div class="builder-table-wrap" id="builder-table-wrap">
+      <div class="builder-palette" role="listbox" aria-label="Periodic table">
+        ${main}
+      </div>
+      <div class="builder-palette builder-fblock" role="listbox" aria-label="Lanthanides and actinides">
+        ${fblock}
+      </div>
+    </div>`
+}
+
+export function mountShell(app: HTMLElement): {
+  canvasHost: HTMLElement
+  refresh: (
+    state: LabState,
+    def: MoleculeDef,
+    resolved: ResolvedMolecule,
+    polarity: PolarityResult,
+    interaction: InteractionResult | null,
+  ) => void
+} {
+  app.innerHTML = `
+    <div class="lab" id="lab-root">
+      <header class="lab-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <h1>Molecular Structure &amp; Polarity</h1>
+            <p class="tagline">Explore shape, bonds, and electron sharing</p>
+          </div>
+        </div>
+        <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Lesson mode"></div>
+      </header>
+
+      <div class="lab-body">
+        <aside class="panel panel-left" id="panel-left"></aside>
+        <main class="viewport">
+          <div class="canvas-host" id="canvas-host"></div>
+          <div class="viewport-hint" id="viewport-hint">Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect</div>
+          <div class="legend" id="legend" hidden>
+            <span class="legend-swatch rich"></span> Electron cloud (δ−)
+          </div>
+        </main>
+        <aside class="panel panel-right" id="panel-right"></aside>
+      </div>
+
+    </div>
+  `
+
+  return {
+    canvasHost: app.querySelector('#canvas-host')!,
+    refresh() {
+      /* replaced by bindControls */
+    },
+  }
+}
+
+export function bindControls(
+  app: HTMLElement,
+  handlers: ControlHandlers,
+): (
+  state: LabState,
+  def: MoleculeDef,
+  resolved: ResolvedMolecule,
+  polarity: PolarityResult,
+  interaction: InteractionResult | null,
+  resolvedB?: ResolvedMolecule | null,
+) => void {
+  const left = app.querySelector('#panel-left')!
+  const right = app.querySelector('#panel-right')!
+  const tabs = app.querySelector('#mode-tabs')!
+  const legend = app.querySelector('#legend') as HTMLElement
+  const hint = app.querySelector('#viewport-hint') as HTMLElement
+  const root = app.querySelector('#lab-root')!
+
+  tabs.innerHTML = TOP_TAB_ORDER.map(
+    (tab) =>
+      `<button type="button" class="mode-tab" data-top-tab="${tab}" role="tab">${TOP_TAB_LABELS[tab]}</button>`,
+  ).join('')
+
+  tabs.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-top-tab]')
+    if (btn?.dataset.topTab) handlers.onTopTab(btn.dataset.topTab as TopTab)
+  })
+
+  left.addEventListener('change', (e) => {
+    const t = e.target as HTMLElement
+    if (t instanceof HTMLSelectElement && t.id === 'visualizer-mode-select') {
+      handlers.onMode(t.value as LabMode)
+    }
+    if (t instanceof HTMLSelectElement && t.id === 'molecule-select') {
+      handlers.onMolecule(t.value)
+    }
+    if (t instanceof HTMLSelectElement && t.id === 'molecule-b-select') {
+      handlers.onMoleculeB(t.value)
+    }
+    if (t instanceof HTMLSelectElement && t.id === 'rep-select') {
+      handlers.onRepresentation(t.value as Representation)
+    }
+    if (t instanceof HTMLSelectElement && t.id === 'builder-bond-order') {
+      handlers.onBuilderBondOrder(parseInt(t.value, 10) as 1 | 2 | 3)
+    }
+    if (t instanceof HTMLInputElement && t.dataset.overlay) {
+      handlers.onOverlay(t.dataset.overlay as keyof OverlayState, t.checked)
+    }
+  })
+
+  left.addEventListener('input', (e) => {
+    const t = e.target as HTMLInputElement
+    if (t.id === 'cloud-opacity-slider') {
+      handlers.onCloudOpacity(parseFloat(t.value))
+    }
+    if (t.id === 'separation-slider') {
+      handlers.onSeparation(parseFloat(t.value))
+    }
+    const orientMatch = t.id.match(/^orient-([ab])-([xyz])$/)
+    if (orientMatch) {
+      const which = orientMatch[1] === 'a' ? 'A' : 'B'
+      const axis = orientMatch[2] as keyof MoleculeOrientation
+      handlers.onOrient(which, axis, parseFloat(t.value))
+    }
+  })
+
+  const onBuilderClick = (e: Event) => {
+    const t = (e.target as HTMLElement).closest<HTMLElement>(
+      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-add-sub], [data-builder-lp], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
+    )
+    if (!t) return
+    if (t.dataset.builderTool) {
+      handlers.onBuilderTool(t.dataset.builderTool as BuilderTool)
+    }
+    if (t.dataset.builderTarget) {
+      handlers.onBuilderPaletteTarget(
+        t.dataset.builderTarget as BuilderPaletteTarget,
+      )
+    }
+    if (t.dataset.element) {
+      handlers.onBuilderElement(t.dataset.element)
+    }
+    if (t.hasAttribute('data-builder-add-sub')) {
+      handlers.onBuilderAddSubstituent()
+    }
+    if (t.dataset.builderLp !== undefined) {
+      handlers.onBuilderLonePairs(parseInt(t.dataset.builderLp, 10))
+    }
+    if (t.hasAttribute('data-builder-clear')) {
+      handlers.onBuilderClear()
+    }
+    if (t.hasAttribute('data-builder-snap-vsepr')) {
+      handlers.onBuilderSnapVsepr()
+    }
+    if (t.hasAttribute('data-builder-undo')) {
+      handlers.onBuilderUndo()
+    }
+    if (t.hasAttribute('data-builder-redo')) {
+      handlers.onBuilderRedo()
+    }
+    if (t.hasAttribute('data-builder-load-viz')) {
+      handlers.onBuilderLoadVisualizer()
+    }
+    if (t.hasAttribute('data-builder-load-induced')) {
+      handlers.onBuilderLoadInduced()
+    }
+    if (t.dataset.snapBond !== undefined) {
+      handlers.onBuilderSnapBond(parseInt(t.dataset.snapBond, 10))
+    }
+    if (t.dataset.setOrder !== undefined && t.dataset.bondIndex !== undefined) {
+      handlers.onBuilderSetBondOrder(
+        parseInt(t.dataset.bondIndex, 10),
+        parseInt(t.dataset.setOrder, 10) as 1 | 2 | 3,
+      )
+    }
+  }
+  left.addEventListener('click', onBuilderClick)
+  right.addEventListener('click', onBuilderClick)
+
+  function applyPaletteSearch(query: string, selectedSymbol: string) {
+    paletteSearchQuery = query
+    const resultsEl = left.querySelector('#palette-search-results') as HTMLElement | null
+    const tableWrap = left.querySelector('#builder-table-wrap') as HTMLElement | null
+    const clearBtn = left.querySelector('#palette-search-clear') as HTMLElement | null
+    const q = query.trim()
+    if (clearBtn) clearBtn.hidden = !q
+
+    if (!resultsEl || !tableWrap) return
+
+    if (!q) {
+      resultsEl.hidden = true
+      resultsEl.innerHTML = ''
+      tableWrap.hidden = false
+      root.classList.remove('palette-filtering')
+      return
+    }
+
+    const hits = searchElements(q)
+    tableWrap.hidden = true
+    resultsEl.hidden = false
+    root.classList.add('palette-filtering')
+
+    if (!hits.length) {
+      resultsEl.innerHTML = `<p class="palette-search-empty">No elements match “${q
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/"/g, '&quot;')}”. Try a symbol (Fe), name (iron), or atomic number (26).</p>`
+      return
+    }
+
+    const top = hits.slice(0, 24)
+    resultsEl.innerHTML = `
+      <div class="palette-search-count">${hits.length} match${hits.length === 1 ? '' : 'es'}${
+        hits.length > 24 ? ' · showing top 24' : ''
+      }</div>
+      <div class="palette-search-list" role="listbox" aria-label="Search results">
+        ${top.map((h) => searchResultButton(h.symbol, selectedSymbol)).join('')}
+      </div>`
+  }
+
+  left.addEventListener('input', (e) => {
+    const t = e.target as HTMLInputElement
+    if (t.id !== 'palette-search') return
+    const selected =
+      left.querySelector<HTMLElement>('.builder-selected-sym')?.textContent?.trim() ??
+      'C'
+    applyPaletteSearch(t.value, selected)
+  })
+
+  left.addEventListener('keydown', (e) => {
+    const ke = e as KeyboardEvent
+    const t = ke.target as HTMLInputElement
+    if (t.id !== 'palette-search') return
+    if (ke.key === 'Escape') {
+      ke.preventDefault()
+      t.value = ''
+      applyPaletteSearch('', '')
+      return
+    }
+    if (ke.key === 'Enter') {
+      ke.preventDefault()
+      const hits = searchElements(t.value)
+      if (hits[0]) {
+        handlers.onBuilderElement(hits[0].symbol)
+        // Keep query so the student sees what they searched; focus stays useful
+        requestAnimationFrame(() => {
+          const input = left.querySelector<HTMLInputElement>('#palette-search')
+          input?.focus()
+          if (input) {
+            const len = input.value.length
+            input.setSelectionRange(len, len)
+          }
+        })
+      }
+    }
+  })
+
+  left.addEventListener('click', (e) => {
+    const clear = (e.target as HTMLElement).closest('#palette-search-clear')
+    if (!clear) return
+    e.preventDefault()
+    paletteSearchQuery = ''
+    const input = left.querySelector<HTMLInputElement>('#palette-search')
+    if (input) input.value = ''
+    applyPaletteSearch('', '')
+    input?.focus()
+  })
+
+  return (state, def, resolved, polarity, interaction, resolvedB?) => {
+    root.classList.toggle('embed', state.embed)
+    root.classList.toggle('builder-mode', isBuilderMode(state.mode))
+    const induced = isInducedMode(state.mode)
+    const builder = isBuilderMode(state.mode)
+    const visualizer = isVisualizerMode(state.mode)
+    const activeTop = topTabForMode(state.mode)
+
+    tabs.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
+      const on = btn.dataset.topTab === activeTop
+      btn.classList.toggle('active', on)
+      btn.setAttribute('aria-selected', String(on))
+    })
+
+    const showLegend = state.overlays.enColors || state.cloudOpacity > 0.05
+    legend.hidden = !showLegend
+    legend.toggleAttribute('hidden', !showLegend)
+    legend.style.display = showLegend ? 'flex' : 'none'
+
+    if (builder) {
+      const tool = TOOL_META.find((t) => t.id === state.builder.tool)
+      hint.textContent = `${tool?.hint ?? ''} · Drag to rotate (except Move) · Scroll to zoom`
+    } else {
+      hint.textContent =
+        'Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect'
+    }
+
+    const showGeometry =
+      state.mode === 'geometry' || state.mode === 'explore' || builder
+    const showBonds =
+      state.mode === 'bonds' || state.mode === 'explore' || builder
+    const showPolarity =
+      state.mode === 'polarity' ||
+      state.mode === 'explore' ||
+      state.mode === 'induced' ||
+      builder
+
+    const selectedSource =
+      state.selectedSide === 'B' && resolvedB
+        ? resolvedB
+        : resolved
+    const selected =
+      state.selectedAtom !== null
+        ? selectedSource.atoms[state.selectedAtom] ?? null
+        : null
+    const angles = measuredAngles(resolved)
+    const molB = MOLECULES.find((m) => m.id === state.moleculeBId)
+    const bondReport = builder ? bondLengthReport(state.builder) : []
+    const vsepr = builder ? suggestVsepr(state.builder) : null
+    const customOpt = state.customMolecule
+      ? {
+          formula: state.customMolecule.formula,
+          name: state.customMolecule.name,
+        }
+      : null
+    const canUndo = state.builderPast.length > 0
+    const canRedo = state.builderFuture.length > 0
+    const canLoad = state.builder.atoms.length > 0
+
+    const overlaysHtml = OVERLAY_META.filter((o) => o.modes.includes(state.mode))
+      .map(
+        (o) => `
+              <label class="toggle">
+                <input type="checkbox" data-overlay="${o.key}" ${state.overlays[o.key] ? 'checked' : ''} />
+                <span>${o.label}</span>
+              </label>`,
+      )
+      .join('')
+
+    if (builder) {
+      const centralAtom = state.builder.atoms[0] ?? null
+      const steric = builderStericCount(state.builder)
+      const hasCentral = centralAtom !== null
+      const pickingSub = state.builder.paletteTarget === 'substituent'
+      const lpTargetIdx =
+        hasCentral &&
+        state.selectedSide === 'A' &&
+        state.selectedAtom !== null &&
+        state.selectedAtom < state.builder.atoms.length
+          ? state.selectedAtom
+          : 0
+      const lpAtom = state.builder.atoms[lpTargetIdx] ?? null
+      const lpCount = lpAtom?.lonePairs ?? 0
+      const maxLp =
+        lpTargetIdx === 0
+          ? Math.min(
+              MAX_CENTRAL_LONE_PAIRS,
+              Math.max(0, MAX_STERIC_NUMBER - state.builder.bonds.length),
+            )
+          : MAX_CENTRAL_LONE_PAIRS
+      const lpTargetLabel = lpAtom
+        ? lpTargetIdx === 0
+          ? `${lpAtom.element} (center)`
+          : `${lpAtom.element} (atom ${lpTargetIdx + 1})`
+        : 'atom'
+      const canAddSub = hasCentral && pickingSub && steric < MAX_STERIC_NUMBER
+      const activePaletteEl =
+        !pickingSub && centralAtom
+          ? centralAtom.element
+          : state.builder.paletteElement
+      left.innerHTML = `
+        <section class="control-block">
+          <h2>Build</h2>
+          <div class="builder-history">
+            <button type="button" class="tool-btn ${!pickingSub ? 'active' : ''}"
+              data-builder-target="central">Central atom${centralAtom ? `: ${centralAtom.element}` : ''}</button>
+            <button type="button" class="tool-btn ${pickingSub ? 'active' : ''}"
+              data-builder-target="substituent" ${hasCentral ? '' : 'disabled'}>Substituent</button>
+          </div>
+          ${paletteHtml(activePaletteEl)}
+          ${
+            pickingSub && hasCentral
+              ? `
+          <div class="builder-add-row">
+            <select id="builder-bond-order" aria-label="Bond order">
+              <option value="1" ${state.builder.bondOrder === 1 ? 'selected' : ''}>Single</option>
+              <option value="2" ${state.builder.bondOrder === 2 ? 'selected' : ''}>Double</option>
+              <option value="3" ${state.builder.bondOrder === 3 ? 'selected' : ''}>Triple</option>
+            </select>
+            <button type="button" class="primary-btn" data-builder-add-sub ${canAddSub ? '' : 'disabled'}>
+              + Add ${state.builder.paletteElement}
+            </button>
+          </div>`
+              : `<p class="help">${hasCentral ? 'Pick an element above to change the central atom, or switch to Substituent.' : 'Pick an element above to set the central atom.'}</p>`
+          }
+          <div class="builder-lp-row">
+            <span class="field-label">Lone pairs · ${lpTargetLabel}</span>
+            <div class="builder-lp-stepper">
+              <button type="button" class="tool-btn" data-builder-lp="${lpCount - 1}"
+                ${!hasCentral || lpCount <= 0 ? 'disabled' : ''}>−</button>
+              <span class="lp-count">${lpCount}</span>
+              <button type="button" class="tool-btn" data-builder-lp="${lpCount + 1}"
+                ${!hasCentral || lpCount >= maxLp ? 'disabled' : ''}>+</button>
+            </div>
+          </div>
+          <div class="builder-tools-3">
+            ${TOOL_META.map(
+              (t) => `
+              <button type="button" class="tool-btn ${state.builder.tool === t.id ? 'active' : ''}"
+                data-builder-tool="${t.id}" ${hasCentral ? '' : 'disabled'}>${t.id === 'substituent' ? 'Add' : t.label}</button>`,
+            ).join('')}
+          </div>
+          <div class="builder-tools-3">
+            <button type="button" class="tool-btn" data-builder-undo ${canUndo ? '' : 'disabled'}>Undo</button>
+            <button type="button" class="tool-btn" data-builder-redo ${canRedo ? '' : 'disabled'}>Redo</button>
+            <button type="button" class="tool-btn" data-builder-clear ${hasCentral ? '' : 'disabled'}>Clear</button>
+          </div>
+        </section>
+
+        <section class="control-block">
+          <h2>VSEPR &amp; Study</h2>
+          <p class="help">${stericSummary(vsepr)}</p>
+          <button type="button" class="primary-btn" data-builder-snap-vsepr
+            ${vsepr?.canSnap ? '' : 'disabled'}>
+            Snap to ${vsepr?.molecularGeometry ?? 'VSEPR'}
+          </button>
+          <div class="builder-history">
+            <button type="button" class="tool-btn" data-builder-load-viz ${canLoad ? '' : 'disabled'}>
+              Visualizer
+            </button>
+            <button type="button" class="tool-btn" data-builder-load-induced ${canLoad ? '' : 'disabled'}>
+              Induced Dipole
+            </button>
+          </div>
+        </section>
+
+        <section class="control-block">
+          <h2>View &amp; Overlays</h2>
+          <label class="field">
+            <span class="field-label">Representation</span>
+            <select id="rep-select">
+              <option value="ballStick" ${state.representation === 'ballStick' ? 'selected' : ''}>Ball-and-stick</option>
+              <option value="spaceFill" ${state.representation === 'spaceFill' ? 'selected' : ''}>Space-filling</option>
+            </select>
+          </label>
+          <label class="field slider-field">
+            <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(state.cloudOpacity * 100)}%</strong></span>
+            <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${state.cloudOpacity}" aria-label="Electron cloud visibility" />
+            <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
+          </label>
+          ${
+            overlaysHtml
+              ? `<div class="toggles">${overlaysHtml}</div>`
+              : ''
+          }
+        </section>
+      `
+      applyPaletteSearch(paletteSearchQuery, activePaletteEl)
+    } else {
+      root.classList.remove('palette-filtering')
+      left.innerHTML = `
+      ${
+        visualizer
+          ? `
+      <section class="control-block">
+        <h2>Lesson focus</h2>
+        <label class="field">
+          <span class="field-label">View</span>
+          <select id="visualizer-mode-select" aria-label="Molecule Visualizer lesson focus">
+            ${VISUALIZER_MODES.map(
+              (m) =>
+                `<option value="${m}" ${state.mode === m ? 'selected' : ''}>${MODE_LABELS[m]}</option>`,
+            ).join('')}
+          </select>
+        </label>
+        <p class="help">Geometry, bonds, polarity, or free explore — same molecule, different teaching focus.</p>
+      </section>`
+          : ''
+      }
+      <section class="control-block">
+        <h2>${induced ? 'Molecules' : 'Molecule'}</h2>
+        <label class="field">
+          <span class="field-label">${induced ? 'Molecule A' : 'Choose'}</span>
+          <select id="molecule-select" aria-label="${induced ? 'Molecule A' : 'Molecule'}">
+            ${moleculeOptions(state.moleculeId, customOpt)}
+          </select>
+        </label>
+        ${
+          induced
+            ? `
+          <label class="field">
+            <span class="field-label">Molecule B</span>
+            <select id="molecule-b-select" aria-label="Molecule B">
+              ${moleculeOptions(state.moleculeBId, customOpt)}
+            </select>
+          </label>
+        `
+            : ''
+        }
+      </section>
+
+      ${
+        induced
+          ? `
+      <section class="control-block induced-block">
+        <h2>Arrangement</h2>
+        <p class="help">Move the pair closer and tilt or turn each molecule to see electron clouds respond.</p>
+        <label class="field slider-field">
+          <span class="field-label">Distance apart = <strong id="separation-readout">${state.separation.toFixed(1)} Å</strong></span>
+          <input id="separation-slider" type="range" min="2.5" max="10" step="0.1" value="${state.separation}" aria-label="Molecule separation" />
+          <span class="slider-ends"><span>Close</span><span>Far</span></span>
+        </label>
+        <div class="orient-grid">
+          ${orientCard('Molecule A', 'A', state.orientationA)}
+          ${orientCard('Molecule B', 'B', state.orientationB)}
+        </div>
+      </section>
+      `
+          : ''
+      }
+
+      <section class="control-block">
+        <h2>View</h2>
+        <label class="field">
+          <span class="field-label">Representation</span>
+          <select id="rep-select">
+            <option value="ballStick" ${state.representation === 'ballStick' ? 'selected' : ''}>Ball-and-stick</option>
+            <option value="spaceFill" ${state.representation === 'spaceFill' ? 'selected' : ''}>Space-filling</option>
+          </select>
+        </label>
+        <label class="field slider-field">
+          <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(state.cloudOpacity * 100)}%</strong></span>
+          <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${state.cloudOpacity}" aria-label="Electron cloud visibility" />
+          <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
+        </label>
+        <p class="help">Slide right to show the electron cloud; left to hide it.</p>
+      </section>
+
+      ${
+        overlaysHtml
+          ? `
+      <section class="control-block">
+        <h2>Overlays</h2>
+        <div class="toggles">
+          ${overlaysHtml}
+        </div>
+      </section>`
+          : ''
+      }
+    `
+    }
+
+    const inducedFacts =
+      induced && interaction && molB
+        ? `
+          <div><dt>Pair</dt><dd>${def.formula} + ${molB.formula}</dd></div>
+          <div><dt>Strength</dt><dd id="inspect-strength"><span class="strength-${interaction.strengthLabel.toLowerCase()}">${interaction.strengthLabel}</span> · <span id="inspect-strength-pct">${Math.round(interaction.strength * 100)}%</span></dd></div>
+          <div><dt>Type</dt><dd id="inspect-type">${interaction.interactionType}</dd></div>
+          <div><dt>A · ${def.formula}</dt><dd id="inspect-mol-a" class="${interaction.basePolarA ? 'polar-yes' : 'polar-no'}">${interaction.basePolarA ? 'Polar' : 'Nonpolar'}</dd></div>
+          <div><dt>B · ${molB.formula}</dt><dd id="inspect-mol-b" class="${interaction.basePolarB ? 'polar-yes' : 'polar-no'}">${interaction.basePolarB ? 'Polar' : 'Nonpolar'}</dd></div>
+          <div><dt>Cloud lean A</dt><dd id="inspect-warp-a">${interaction.warpA.toFixed(2)} Å</dd></div>
+          <div><dt>Cloud lean B</dt><dd id="inspect-warp-b">${interaction.warpB.toFixed(2)} Å</dd></div>
+        `
+        : ''
+
+    right.innerHTML = `
+      <section class="control-block inspector">
+        <h2>Inspector</h2>
+        <dl class="facts">
+          ${
+            induced
+              ? inducedFacts
+              : `
+          <div><dt>Formula</dt><dd>${def.formula}</dd></div>
+          ${
+            builder
+              ? `
+            <div><dt>Atoms</dt><dd>${state.builder.atoms.length}</dd></div>
+            <div><dt>Bonds</dt><dd>${state.builder.bonds.length}</dd></div>
+          `
+              : `
+            <div><dt>Electron geometry</dt><dd>${def.electronGeometry}</dd></div>
+            <div><dt>Molecular geometry</dt><dd>${def.molecularGeometry}</dd></div>
+          `
+          }
+          ${
+            showGeometry && resolved.atoms.length >= 3
+              ? `<div><dt>Bond angles</dt><dd>${formatAngleList(def.bondAngles.length && !builder ? def.bondAngles : angles)}</dd></div>`
+              : ''
+          }
+          ${
+            showBonds && !builder
+              ? `<div><dt>Bond lengths</dt><dd>${
+                  resolved.bonds.length
+                    ? resolved.bonds
+                        .map((b) => {
+                          const kind =
+                            b.order === 1
+                              ? 'single'
+                              : b.order === 2
+                                ? 'double'
+                                : 'triple'
+                          return `${b.length.toFixed(2)} Å (${kind})`
+                        })
+                        .join('<br>')
+                    : '—'
+                }</dd></div>`
+              : ''
+          }
+          ${
+            showPolarity
+              ? `
+            <div><dt>Largest ΔEN</dt><dd>${polarity.maxDeltaEN.toFixed(2)}</dd></div>
+            <div><dt>Polarity</dt><dd class="${polarity.isPolar ? 'polar-yes' : 'polar-no'}">${
+              resolved.atoms.length < 2
+                ? '—'
+                : polarity.isPolar
+                  ? 'Polar'
+                  : 'Nonpolar'
+            }</dd></div>
+          `
+              : ''
+          }
+          `
+          }
+        </dl>
+        ${
+          builder && vsepr
+            ? `
+          <div class="builder-insight">
+            <h3>VSEPR</h3>
+            <p>${stericSummary(vsepr)}</p>
+          </div>`
+            : ''
+        }
+        ${
+          builder && bondReport.length
+            ? `
+          <div class="bond-report">
+            <h3>Bond lengths</h3>
+            <ul>
+              ${bondReport
+                .map((b) => {
+                  const kind =
+                    b.order === 1 ? 'single' : b.order === 2 ? 'double' : 'triple'
+                  const delta = b.measured - b.typical
+                  return `<li>
+                    <div class="bond-line">
+                      <strong>${b.label}</strong>
+                      <span class="bond-kind">${kind}</span>
+                    </div>
+                    <div class="bond-metrics">
+                      <span>Yours ${b.measured.toFixed(2)} Å</span>
+                      <span>Typical ${b.typical.toFixed(2)} Å</span>
+                      <span class="${Math.abs(delta) > 0.15 ? 'bond-off' : 'bond-ok'}">${
+                        delta >= 0 ? '+' : ''
+                      }${delta.toFixed(2)} Å</span>
+                    </div>
+                    <div class="bond-actions">
+                      <button type="button" data-set-order="1" data-bond-index="${b.index}">1×</button>
+                      <button type="button" data-set-order="2" data-bond-index="${b.index}">2×</button>
+                      <button type="button" data-set-order="3" data-bond-index="${b.index}">3×</button>
+                      <button type="button" data-snap-bond="${b.index}">Snap to typical</button>
+                    </div>
+                  </li>`
+                })
+                .join('')}
+            </ul>
+          </div>`
+            : ''
+        }
+        ${
+          selected
+            ? `
+          <div class="selected-atom">
+            <h3>Selected atom${
+              induced && state.selectedSide
+                ? ` (${state.selectedSide})`
+                : builder
+                  ? ` · ${selected.lonePairs} lone pair${selected.lonePairs === 1 ? '' : 's'}`
+                  : ''
+            }</h3>
+            ${periodicTileHtml(selected.element, selected.en)}
+          </div>`
+            : ''
+        }
+        <p class="notes">${
+          builder
+            ? def.notes
+            : induced && interaction
+              ? interaction.tip
+              : def.notes
+        }</p>
+        ${
+          showPolarity && !induced && resolved.atoms.length >= 2
+            ? `<p class="verdict">${polarity.verdict}</p>`
+            : ''
+        }
+        ${
+          induced && interaction
+            ? `<p class="verdict" id="inspect-summary">${interaction.summary}</p>`
+            : ''
+        }
+        ${
+          builder && !state.builder.atoms.length
+            ? `<p class="verdict">Choose an element and click the workspace to place your first atom.</p>`
+            : ''
+        }
+      </section>
+    `
+  }
+}
