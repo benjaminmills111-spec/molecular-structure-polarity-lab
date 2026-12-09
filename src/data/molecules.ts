@@ -126,7 +126,7 @@ export const MOLECULES: MoleculeDef[] = [
       { element: 'Cl', position: [0.995, 0, 0], lonePairs: 3 },
     ],
     bonds: [{ a: 0, b: 1, order: 1 }],
-    notes: 'Same atoms mean ΔEN = 0, so the bond is nonpolar.',
+    notes: 'Both atoms are the same, so they share electrons equally (nonpolar).',
   },
   {
     id: 'o2',

@@ -90,6 +90,9 @@ export class MoleculeScene {
   private container: HTMLElement
   private animId = 0
   private disposed = false
+  private resizeObserver: ResizeObserver | null = null
+  private scaleRulerEl: HTMLElement | null = null
+  private lastScaleKey = ''
 
   onAtomClick: ((side: 'A' | 'B', index: number) => void) | null = null
   onAtomDeselect: (() => void) | null = null
@@ -106,7 +109,7 @@ export class MoleculeScene {
   constructor(container: HTMLElement) {
     this.softParticleTexture = createSoftParticleTexture()
     this.container = container
-    this.scene.background = new THREE.Color(0xe8f0ee)
+    this.scene.background = new THREE.Color(0x0f1c24)
 
     const w = container.clientWidth || 640
     const h = container.clientHeight || 480
@@ -117,6 +120,9 @@ export class MoleculeScene {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     this.renderer.setSize(w, h)
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.06
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.domElement.className = 'lab-canvas'
     container.appendChild(this.renderer.domElement)
 
@@ -135,21 +141,23 @@ export class MoleculeScene {
     this.controls.maxDistance = 18
     this.controls.target.set(0, 0, 0)
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.72)
-    const key = new THREE.DirectionalLight(0xffffff, 0.85)
-    key.position.set(4, 8, 6)
-    const fill = new THREE.DirectionalLight(0xb8d4ce, 0.35)
-    fill.position.set(-5, -2, -4)
-    this.scene.add(ambient, key, fill, this.root)
+    const hemi = new THREE.HemisphereLight(0xf8fffd, 0x9cb8b0, 0.95)
+    const key = new THREE.DirectionalLight(0xfffbf2, 1.35)
+    key.position.set(5, 9, 7)
+    const rim = new THREE.DirectionalLight(0x9be3d6, 0.7)
+    rim.position.set(-6, 4, -6)
+    const fill = new THREE.DirectionalLight(0xd8ece7, 0.38)
+    fill.position.set(-3, -5, 4)
+    this.scene.add(hemi, key, rim, fill, this.root)
 
-    // Soft-edged ground disc (radial alpha — no hard rim)
+    // Soft-edged holo-stage disc beneath the molecule
     const ground = new THREE.Mesh(
       new THREE.CircleGeometry(9, 64),
       new THREE.MeshBasicMaterial({
         map: this.softParticleTexture,
-        color: 0xc5d8d1,
+        color: 0x1e5c58,
         transparent: true,
-        opacity: 0.5,
+        opacity: 0.35,
         depthWrite: false,
       }),
     )
@@ -157,17 +165,67 @@ export class MoleculeScene {
     ground.position.y = -2.2
     this.scene.add(ground)
 
+    this.scaleRulerEl = container.parentElement?.querySelector('#scale-ruler') ?? null
+
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown)
     this.renderer.domElement.addEventListener('pointermove', this.onPointerMove)
     this.renderer.domElement.addEventListener('pointerup', this.onPointerUp)
     window.addEventListener('resize', this.onResize)
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.onResize())
+      this.resizeObserver.observe(this.container)
+    }
     this.loop()
+  }
+
+  private updateScaleBar() {
+    if (!this.scaleRulerEl) return
+    const h = this.container.clientHeight || 480
+    const dist = this.camera.position.distanceTo(this.controls.target)
+    if (dist <= 0) return
+    const fovRad = (this.camera.fov * Math.PI) / 180
+    const worldHeight = 2 * dist * Math.tan(fovRad / 2)
+    const pxPerAngstrom = (h / worldHeight) * SCALE
+
+    const steps = [0.25, 0.5, 1, 2, 5, 10]
+    let step = steps[steps.length - 1]
+    for (const s of steps) {
+      if (s * pxPerAngstrom >= 48) {
+        step = s
+        break
+      }
+    }
+
+    const key = `${step}:${Math.round(pxPerAngstrom * 2)}:${h}`
+    if (key === this.lastScaleKey) return
+    this.lastScaleKey = key
+
+    const halfH = h / 2
+    const minorStep = step / 2
+    const maxN = Math.ceil(halfH / (minorStep * pxPerAngstrom))
+    let html = ''
+    for (let n = -maxN; n <= maxN; n++) {
+      const val = n * minorStep
+      const y = halfH - val * pxPerAngstrom
+      if (y < 14 || y > h - 14) continue
+      const isMajor = n % 2 === 0
+      if (isMajor) {
+        const absVal = Math.abs(val)
+        const text =
+          absVal < 1e-6 ? '0 Å' : `${Number(absVal.toFixed(2))} Å`
+        html += `<div class="scale-tick major" style="top:${y.toFixed(1)}px"><span class="scale-tick-label">${text}</span><span class="scale-tick-line"></span></div>`
+      } else {
+        html += `<div class="scale-tick minor" style="top:${y.toFixed(1)}px"><span class="scale-tick-line"></span></div>`
+      }
+    }
+    this.scaleRulerEl.innerHTML = html
   }
 
   private loop = () => {
     if (this.disposed) return
     this.animId = requestAnimationFrame(this.loop)
     this.controls.update()
+    this.updateScaleBar()
     this.renderer.render(this.scene, this.camera)
     this.labelRenderer.render(this.scene, this.camera)
   }
@@ -278,6 +336,7 @@ export class MoleculeScene {
   dispose() {
     this.disposed = true
     cancelAnimationFrame(this.animId)
+    this.resizeObserver?.disconnect()
     window.removeEventListener('resize', this.onResize)
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown)
     this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove)
@@ -329,6 +388,16 @@ export class MoleculeScene {
       this.drawMolecule(mol, state)
     }
 
+    if (this.builderActive) {
+      this.controls.enablePan = false
+      if (this.controls.target.lengthSq() > 1e-6) {
+        this.controls.target.set(0, 0, 0)
+        this.controls.update()
+      }
+    } else {
+      this.controls.enablePan = true
+    }
+
     this.frameScene(molecules, state.representation)
   }
 
@@ -350,6 +419,7 @@ export class MoleculeScene {
     const chargeColors = atomChargeColors(resolved, charges)
     const clouds = cloudRadii(resolved, charges)
 
+    const atomColorByIndex: number[] = []
     for (const atom of resolved.atoms) {
       const info = ELEMENTS[atom.element]
       const isSpace = representation === 'spaceFill'
@@ -362,6 +432,7 @@ export class MoleculeScene {
         const c = chargeColors[atom.index]
         color = (c.r << 16) | (c.g << 8) | c.b
       }
+      atomColorByIndex[atom.index] = color
 
       const selected =
         selectable &&
@@ -369,18 +440,32 @@ export class MoleculeScene {
         selectedAtom === atom.index
       const mat = new THREE.MeshStandardMaterial({
         color,
-        metalness: 0.08,
-        roughness: 0.45,
+        metalness: 0.02,
+        roughness: 0.72,
         emissive: selected ? 0x1a7a6d : 0x000000,
-        emissiveIntensity: selected ? 0.35 : 0,
+        emissiveIntensity: selected ? 0.28 : 0,
       })
-      const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 32, 24), mat)
+      const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 36, 28), mat)
       mesh.position.copy(this.worldVec(atom.position, placement))
       mesh.userData.atomIndex = selectable ? atom.index : -1
       mesh.userData.side = selectable ? side : undefined
       mesh.renderOrder = 10
       this.root.add(mesh)
       if (selectable) this.atomMeshes.push(mesh)
+
+      if (selected) {
+        const halo = new THREE.Mesh(
+          new THREE.SphereGeometry(radius * 1.16, 28, 20),
+          new THREE.MeshBasicMaterial({
+            color: 0x26b39f,
+            transparent: true,
+            opacity: 0.22,
+            side: THREE.BackSide,
+            depthWrite: false,
+          }),
+        )
+        mesh.add(halo)
+      }
 
       const label = document.createElement('div')
       label.className = 'atom-label'
@@ -402,6 +487,8 @@ export class MoleculeScene {
           selectable &&
             selectedSide === side &&
             state.selectedBond === bond.index,
+          atomColorByIndex[bond.a] ?? 0x7c8a96,
+          atomColorByIndex[bond.b] ?? 0x7c8a96,
         )
 
         if (showMeasures && overlays.bondLengths) {
@@ -452,19 +539,43 @@ export class MoleculeScene {
     if (overlays.netDipole && polarity.netMagnitude > 0.2) {
       const centerLocal =
         resolved.atoms[resolved.def.centralAtom]?.position ?? ([0, 0, 0] as Vec3)
-      const dir = new THREE.Vector3(
-        polarity.netDipole[0],
-        polarity.netDipole[1],
-        polarity.netDipole[2],
-      ).multiplyScalar(SCALE * 1.35)
-      this.addArrow(this.worldVec(centerLocal, placement), dir, 0xc0392b, true)
+      const origin = this.worldVec(centerLocal, placement)
+      const dirWorld = this.worldDir(polarity.netDipole, placement)
+      const dirUnit = dirWorld.clone().normalize()
+
+      // Measure how far the molecule extends along +dirUnit so the arrow always
+      // clears the outer atoms (especially in space-filling mode).
+      let maxProj = 0
+      for (const atom of resolved.atoms) {
+        const info = ELEMENTS[atom.element]
+        const atomR =
+          (representation === 'spaceFill'
+            ? (info?.vanDerWaals ?? 1.4) * 0.55
+            : Math.max(0.18, (info?.radius ?? 0.5) * 0.55)) * SCALE
+        const rel = this.worldVec(atom.position, placement).sub(origin)
+        maxProj = Math.max(maxProj, rel.dot(dirUnit) + atomR)
+      }
+
+      const baseLen = dirWorld.length() * SCALE * 1.35
+      const minClearLen = maxProj + (representation === 'spaceFill' ? 1.15 : 0.75)
+      const arrowLen = Math.max(baseLen, minClearLen)
+      const arrowVec = dirUnit.clone().multiplyScalar(arrowLen)
+
+      this.addArrow(
+        origin,
+        arrowVec,
+        0xff4d4d,
+        true,
+        representation === 'spaceFill',
+      )
 
       const el = document.createElement('div')
       el.className = 'measure-label net-dipole'
       el.textContent = mol.labelPrefix ? `${mol.labelPrefix} net dipole` : 'Net dipole'
       const obj = new CSS2DObject(el)
-      const tip = this.worldVec(centerLocal, placement).add(dir.clone().multiplyScalar(0.55))
-      obj.position.copy(tip)
+      // Place the label past the arrowhead so it never covers the arrow.
+      const labelPos = origin.clone().addScaledVector(dirUnit, arrowLen + 0.35)
+      obj.position.copy(labelPos)
       this.root.add(obj)
     }
 
@@ -681,13 +792,15 @@ export class MoleculeScene {
     b: THREE.Vector3,
     order: number,
     selected: boolean,
+    colorA = 0x7c8a96,
+    colorB = 0x7c8a96,
   ) {
     const dir = new THREE.Vector3().subVectors(b, a)
     const len = dir.length()
     const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5)
     dir.normalize()
 
-    const radius = order === 1 ? 0.07 : order === 2 ? 0.055 : 0.048
+    const radius = order === 1 ? 0.072 : order === 2 ? 0.056 : 0.048
     const offsets =
       order === 1
         ? [0]
@@ -699,18 +812,46 @@ export class MoleculeScene {
     const up = Math.abs(dir.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0)
     const side = new THREE.Vector3().crossVectors(dir, up).normalize()
 
+    const halfLen = len * 0.48
+    const tint = (hex: number) =>
+      new THREE.Color(hex).lerp(new THREE.Color(0xc8d4d1), 0.25)
+
+    const matA = new THREE.MeshStandardMaterial({
+      color: selected ? 0x1a7a6d : tint(colorA),
+      metalness: 0.04,
+      roughness: 0.72,
+    })
+    const matB = new THREE.MeshStandardMaterial({
+      color: selected ? 0x1a7a6d : tint(colorB),
+      metalness: 0.04,
+      roughness: 0.72,
+    })
+
+    const quat = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      dir,
+    )
+
     for (const off of offsets) {
-      const geo = new THREE.CylinderGeometry(radius, radius, len * 0.92, 12)
-      const mat = new THREE.MeshStandardMaterial({
-        color: selected ? 0x1a7a6d : 0x4a5560,
-        metalness: 0.15,
-        roughness: 0.55,
-      })
-      const mesh = new THREE.Mesh(geo, mat)
-      mesh.position.copy(mid).addScaledVector(side, off)
-      mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
-      mesh.renderOrder = 10
-      this.root.add(mesh)
+      const geoA = new THREE.CylinderGeometry(radius, radius, halfLen, 18)
+      const meshA = new THREE.Mesh(geoA, matA)
+      meshA.position
+        .copy(mid)
+        .addScaledVector(dir, -halfLen * 0.5)
+        .addScaledVector(side, off)
+      meshA.quaternion.copy(quat)
+      meshA.renderOrder = 10
+      this.root.add(meshA)
+
+      const geoB = new THREE.CylinderGeometry(radius, radius, halfLen, 18)
+      const meshB = new THREE.Mesh(geoB, matB)
+      meshB.position
+        .copy(mid)
+        .addScaledVector(dir, halfLen * 0.5)
+        .addScaledVector(side, off)
+      meshB.quaternion.copy(quat)
+      meshB.renderOrder = 10
+      this.root.add(meshB)
     }
   }
 
@@ -771,16 +912,33 @@ export class MoleculeScene {
           : new THREE.Vector3().crossVectors(dir, new THREE.Vector3(1, 0, 0)).normalize()
 
       const pairGroup = new THREE.Group()
-      const lobeMat = new THREE.MeshStandardMaterial({
-        color: 0xf4d03f,
+
+      // Soft translucent orbital lobe enclosing the lone pair
+      const cloudMat = new THREE.MeshStandardMaterial({
+        color: 0xf7d859,
         transparent: true,
-        opacity: 0.85,
-        roughness: 0.4,
+        opacity: 0.26,
+        roughness: 0.75,
+        depthWrite: false,
+      })
+      const cloud = new THREE.Mesh(new THREE.SphereGeometry(0.24, 18, 14), cloudMat)
+      cloud.scale.set(0.95, 1.35, 0.95)
+      cloud.position.copy(center).addScaledVector(dir, baseR + 0.24)
+      cloud.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
+      cloud.renderOrder = 9
+      pairGroup.add(cloud)
+
+      const lobeMat = new THREE.MeshStandardMaterial({
+        color: 0xf6c933,
+        emissive: 0xd49b00,
+        emissiveIntensity: 0.22,
+        roughness: 0.7,
       })
       for (const sign of [-1, 1] as const) {
-        const lobe = new THREE.Mesh(new THREE.SphereGeometry(0.11, 14, 12), lobeMat)
-        lobe.position.copy(center).addScaledVector(dir, baseR + 0.28)
-        lobe.position.addScaledVector(dotAxis, sign * 0.1)
+        const lobe = new THREE.Mesh(new THREE.SphereGeometry(0.085, 16, 14), lobeMat)
+        lobe.position.copy(center).addScaledVector(dir, baseR + 0.3)
+        lobe.position.addScaledVector(dotAxis, sign * 0.095)
+        lobe.renderOrder = 10
         pairGroup.add(lobe)
       }
       this.root.add(pairGroup)
@@ -792,28 +950,40 @@ export class MoleculeScene {
     vector: THREE.Vector3,
     color: number,
     bold: boolean,
+    alwaysVisible = false,
   ) {
     const length = Math.max(0.35, vector.length())
     const dir = vector.clone().normalize()
-    const mid = origin.clone().addScaledVector(dir, length * 0.42)
+    const headLen = bold ? 0.36 : 0.24
+    const shaftLen = Math.max(0.2, length - headLen)
+    const mid = origin.clone().addScaledVector(dir, shaftLen * 0.5)
 
-    const shaftRadius = bold ? 0.055 : 0.04
+    const mat = new THREE.MeshStandardMaterial({
+      color,
+      emissive: color,
+      emissiveIntensity: 0.25,
+      metalness: 0.05,
+      roughness: 0.55,
+      depthTest: !alwaysVisible,
+    })
+
+    const shaftRadius = bold ? 0.068 : 0.042
     const shaft = new THREE.Mesh(
-      new THREE.CylinderGeometry(shaftRadius, shaftRadius, length * 0.75, 10),
-      new THREE.MeshStandardMaterial({ color, metalness: 0.2, roughness: 0.4 }),
+      new THREE.CylinderGeometry(shaftRadius, shaftRadius, shaftLen, 14),
+      mat,
     )
     shaft.position.copy(mid)
     shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
-    shaft.renderOrder = 12
+    shaft.renderOrder = 14
     this.root.add(shaft)
 
     const head = new THREE.Mesh(
-      new THREE.ConeGeometry(bold ? 0.14 : 0.11, bold ? 0.28 : 0.22, 12),
-      new THREE.MeshStandardMaterial({ color, metalness: 0.2, roughness: 0.4 }),
+      new THREE.ConeGeometry(bold ? 0.17 : 0.12, headLen, 16),
+      mat,
     )
-    head.position.copy(origin).addScaledVector(dir, length * 0.85)
+    head.position.copy(origin).addScaledVector(dir, shaftLen + headLen * 0.5)
     head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
-    head.renderOrder = 12
+    head.renderOrder = 14
     this.root.add(head)
   }
 }

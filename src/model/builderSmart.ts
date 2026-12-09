@@ -462,7 +462,7 @@ export function builderToStudyDef(builder: BuilderState): MoleculeDef {
 
 export function stericSummary(suggestion: VseprSuggestion | null): string {
   if (!suggestion) {
-    return 'Pick a central atom, then add substituents and lone pairs.'
+    return 'Add a central atom and substituents to snap to VSEPR.'
   }
   return `${suggestion.electronGeometry} → ${suggestion.molecularGeometry} (SN ${suggestion.stericNumber}: ${suggestion.bondedAtoms} bonds + ${suggestion.lonePairs} LP)`
 }

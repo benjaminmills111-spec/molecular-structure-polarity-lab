@@ -346,7 +346,7 @@ export function computeInteraction(
     tip = 'Compare which cloud leans more.'
   } else {
     summary = 'Strong induction — clouds squash and stretch.'
-    tip = 'Try a polar molecule next to a nonpolar one.'
+    tip = ''
   }
 
   return {

@@ -67,7 +67,7 @@ const MODE_LABELS: Record<LabMode, string> = {
   bonds: 'Bonds',
   polarity: 'Polarity',
   explore: 'Explore',
-  induced: 'Induced Dipole',
+  induced: 'Dipole Visualizer',
   builder: 'Molecule Builder',
 }
 
@@ -75,7 +75,7 @@ const TOP_TAB_ORDER: TopTab[] = ['visualizer', 'induced', 'builder']
 
 const TOP_TAB_LABELS: Record<TopTab, string> = {
   visualizer: 'Molecule Visualizer',
-  induced: 'Induced Dipole',
+  induced: 'Dipole Visualizer',
   builder: 'Molecule Builder',
 }
 
@@ -139,29 +139,51 @@ function periodicTileHtml(element: string, en: number): string {
     </div>`
 }
 
-function moleculeOptions(
-  selectedId: string,
+function moleculeLabel(
+  id: string,
   custom?: { formula: string; name: string } | null,
 ): string {
-  const customOpt = custom
-    ? `<optgroup label="From builder"><option value="custom" ${
-        selectedId === 'custom' ? 'selected' : ''
-      }>${custom.formula} — ${custom.name}</option></optgroup>`
+  if (id === 'custom' && custom) return `${custom.formula} — ${custom.name}`
+  const m = MOLECULES.find((x) => x.id === id)
+  return m ? `${m.formula} — ${m.name}` : id
+}
+
+function moleculeDropdown(
+  id: 'molecule-select' | 'molecule-b-select',
+  selectedId: string,
+  ariaLabel: string,
+  custom?: { formula: string; name: string } | null,
+): string {
+  const customGroup = custom
+    ? `<div class="hud-select-group">
+        <div class="hud-select-group-label">From builder</div>
+        <button type="button" role="option" class="hud-select-option ${selectedId === 'custom' ? 'is-selected' : ''}" data-select-target="${id}" data-value="custom" aria-selected="${selectedId === 'custom'}">${custom.formula} — ${custom.name}</button>
+      </div>`
     : ''
-  return (
-    customOpt +
-    MOLECULE_GROUPS.map(
-      (g) => `
-    <optgroup label="${g.label}">
+  const groups = MOLECULE_GROUPS.map(
+    (g) => `
+    <div class="hud-select-group">
+      <div class="hud-select-group-label">${g.label}</div>
       ${g.ids
-        .map((id) => {
-          const m = MOLECULES.find((x) => x.id === id)!
-          return `<option value="${m.id}" ${m.id === selectedId ? 'selected' : ''}>${m.formula} — ${m.name}</option>`
+        .map((mid) => {
+          const m = MOLECULES.find((x) => x.id === mid)!
+          const sel = m.id === selectedId
+          return `<button type="button" role="option" class="hud-select-option ${sel ? 'is-selected' : ''}" data-select-target="${id}" data-value="${m.id}" aria-selected="${sel}">${m.formula} — ${m.name}</button>`
         })
         .join('')}
-    </optgroup>`,
-    ).join('')
-  )
+    </div>`,
+  ).join('')
+  return `
+    <div class="hud-select" data-hud-select="${id}">
+      <button type="button" id="${id}" class="hud-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="${ariaLabel}">
+        <span class="hud-select-value">${moleculeLabel(selectedId, custom)}</span>
+        <span class="hud-select-caret" aria-hidden="true">▾</span>
+      </button>
+      <div class="hud-select-menu" role="listbox" hidden>
+        ${customGroup}${groups}
+      </div>
+    </div>
+  `
 }
 
 function angleSlider(
@@ -405,6 +427,7 @@ export function mountShell(app: HTMLElement): {
         <main class="viewport">
           <div class="canvas-host" id="canvas-host"></div>
           <div class="viewport-hint" id="viewport-hint">Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect</div>
+          <div class="scale-ruler" id="scale-ruler" aria-label="Vertical distance scale"></div>
           <div class="legend" id="legend" hidden>
             <span class="legend-swatch rich"></span> Electron cloud (δ−)
           </div>
@@ -491,7 +514,7 @@ export function bindControls(
 
   const onBuilderClick = (e: Event) => {
     const t = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-add-sub], [data-builder-lp], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
+      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-lp], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
     )
     if (!t) return
     if (t.dataset.builderTool) {
@@ -504,6 +527,11 @@ export function bindControls(
     }
     if (t.dataset.element) {
       handlers.onBuilderElement(t.dataset.element)
+    }
+    if (t.dataset.builderBondOrder) {
+      handlers.onBuilderBondOrder(
+        parseInt(t.dataset.builderBondOrder, 10) as 1 | 2 | 3,
+      )
     }
     if (t.hasAttribute('data-builder-add-sub')) {
       handlers.onBuilderAddSubstituent()
@@ -620,8 +648,49 @@ export function bindControls(
     }
   })
 
+  const closeHudSelects = () => {
+    left.querySelectorAll<HTMLElement>('.hud-select.is-open').forEach((el) => {
+      el.classList.remove('is-open')
+      el.querySelector('.hud-select-trigger')?.setAttribute('aria-expanded', 'false')
+      const menu = el.querySelector<HTMLElement>('.hud-select-menu')
+      if (menu) menu.hidden = true
+    })
+  }
+
   left.addEventListener('click', (e) => {
-    const clear = (e.target as HTMLElement).closest('#palette-search-clear')
+    const target = e.target as HTMLElement
+    const trigger = target.closest<HTMLButtonElement>('.hud-select-trigger')
+    if (trigger) {
+      e.preventDefault()
+      const wrap = trigger.closest<HTMLElement>('.hud-select')
+      if (!wrap) return
+      const wasOpen = wrap.classList.contains('is-open')
+      closeHudSelects()
+      if (!wasOpen) {
+        wrap.classList.add('is-open')
+        trigger.setAttribute('aria-expanded', 'true')
+        const menu = wrap.querySelector<HTMLElement>('.hud-select-menu')
+        if (menu) {
+          menu.hidden = false
+          menu.querySelector<HTMLElement>('.is-selected')?.scrollIntoView({ block: 'nearest' })
+        }
+      }
+      return
+    }
+    const opt = target.closest<HTMLButtonElement>('.hud-select-option')
+    if (opt) {
+      e.preventDefault()
+      const selectTarget = opt.dataset.selectTarget
+      const val = opt.dataset.value
+      closeHudSelects()
+      if (selectTarget === 'molecule-select' && val) {
+        handlers.onMolecule(val)
+      } else if (selectTarget === 'molecule-b-select' && val) {
+        handlers.onMoleculeB(val)
+      }
+      return
+    }
+    const clear = target.closest('#palette-search-clear')
     if (!clear) return
     e.preventDefault()
     paletteSearchQuery = ''
@@ -629,6 +698,16 @@ export function bindControls(
     if (input) input.value = ''
     applyPaletteSearch('', '')
     input?.focus()
+  })
+
+  document.addEventListener('click', (e) => {
+    if (!(e.target as HTMLElement).closest('.hud-select')) {
+      closeHudSelects()
+    }
+  })
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeHudSelects()
   })
 
   return (state, def, resolved, polarity, interaction, resolvedB?) => {
@@ -652,7 +731,7 @@ export function bindControls(
 
     if (builder) {
       const tool = TOOL_META.find((t) => t.id === state.builder.tool)
-      hint.textContent = `${tool?.hint ?? ''} · Drag to rotate (except Move) · Scroll to zoom`
+      hint.textContent = `${tool?.hint ?? ''} · Drag to rotate · Scroll to zoom`
     } else {
       hint.textContent =
         'Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect'
@@ -734,6 +813,7 @@ export function bindControls(
       left.innerHTML = `
         <section class="control-block">
           <h2>Build</h2>
+          <p class="help">Pick a central atom, then add substituents and lone pairs.</p>
           <div class="builder-history">
             <button type="button" class="tool-btn ${!pickingSub ? 'active' : ''}"
               data-builder-target="central">Central atom${centralAtom ? `: ${centralAtom.element}` : ''}</button>
@@ -744,12 +824,16 @@ export function bindControls(
           ${
             pickingSub && hasCentral
               ? `
-          <div class="builder-add-row">
-            <select id="builder-bond-order" aria-label="Bond order">
-              <option value="1" ${state.builder.bondOrder === 1 ? 'selected' : ''}>Single</option>
-              <option value="2" ${state.builder.bondOrder === 2 ? 'selected' : ''}>Double</option>
-              <option value="3" ${state.builder.bondOrder === 3 ? 'selected' : ''}>Triple</option>
-            </select>
+          <div class="builder-bond-group">
+            <span class="field-label">Bond type</span>
+            <div class="builder-tools-3" role="group" aria-label="Bond order">
+              <button type="button" class="tool-btn ${state.builder.bondOrder === 1 ? 'active' : ''}"
+                data-builder-bond-order="1">— Single</button>
+              <button type="button" class="tool-btn ${state.builder.bondOrder === 2 ? 'active' : ''}"
+                data-builder-bond-order="2">= Double</button>
+              <button type="button" class="tool-btn ${state.builder.bondOrder === 3 ? 'active' : ''}"
+                data-builder-bond-order="3">≡ Triple</button>
+            </div>
             <button type="button" class="primary-btn" data-builder-add-sub ${canAddSub ? '' : 'disabled'}>
               + Add ${state.builder.paletteElement}
             </button>
@@ -781,18 +865,22 @@ export function bindControls(
         </section>
 
         <section class="control-block">
-          <h2>VSEPR &amp; Study</h2>
+          <h2>VSEPR</h2>
           <p class="help">${stericSummary(vsepr)}</p>
           <button type="button" class="primary-btn" data-builder-snap-vsepr
             ${vsepr?.canSnap ? '' : 'disabled'}>
             Snap to ${vsepr?.molecularGeometry ?? 'VSEPR'}
           </button>
+        </section>
+
+        <section class="control-block">
+          <h2>Study</h2>
           <div class="builder-history">
             <button type="button" class="tool-btn" data-builder-load-viz ${canLoad ? '' : 'disabled'}>
               Visualizer
             </button>
             <button type="button" class="tool-btn" data-builder-load-induced ${canLoad ? '' : 'disabled'}>
-              Induced Dipole
+              Dipole Visualizer
             </button>
           </div>
         </section>
@@ -822,13 +910,29 @@ export function bindControls(
     } else {
       root.classList.remove('palette-filtering')
       left.innerHTML = `
+      <section class="control-block">
+        <h2>${induced ? 'Molecules' : 'Molecule'}</h2>
+        <div class="field">
+          <span class="field-label">${induced ? 'Molecule A' : 'Choose'}</span>
+          ${moleculeDropdown('molecule-select', state.moleculeId, induced ? 'Molecule A' : 'Molecule', customOpt)}
+        </div>
+        ${
+          induced
+            ? `
+          <div class="field">
+            <span class="field-label">Molecule B</span>
+            ${moleculeDropdown('molecule-b-select', state.moleculeBId, 'Molecule B', customOpt)}
+          </div>
+        `
+            : ''
+        }
+      </section>
       ${
         visualizer
           ? `
       <section class="control-block">
-        <h2>Lesson focus</h2>
+        <h2>Focus</h2>
         <label class="field">
-          <span class="field-label">View</span>
           <select id="visualizer-mode-select" aria-label="Molecule Visualizer lesson focus">
             ${VISUALIZER_MODES.map(
               (m) =>
@@ -836,40 +940,17 @@ export function bindControls(
             ).join('')}
           </select>
         </label>
-        <p class="help">Geometry, bonds, polarity, or free explore — same molecule, different teaching focus.</p>
       </section>`
           : ''
       }
-      <section class="control-block">
-        <h2>${induced ? 'Molecules' : 'Molecule'}</h2>
-        <label class="field">
-          <span class="field-label">${induced ? 'Molecule A' : 'Choose'}</span>
-          <select id="molecule-select" aria-label="${induced ? 'Molecule A' : 'Molecule'}">
-            ${moleculeOptions(state.moleculeId, customOpt)}
-          </select>
-        </label>
-        ${
-          induced
-            ? `
-          <label class="field">
-            <span class="field-label">Molecule B</span>
-            <select id="molecule-b-select" aria-label="Molecule B">
-              ${moleculeOptions(state.moleculeBId, customOpt)}
-            </select>
-          </label>
-        `
-            : ''
-        }
-      </section>
 
       ${
         induced
           ? `
       <section class="control-block induced-block">
         <h2>Arrangement</h2>
-        <p class="help">Move the pair closer and tilt or turn each molecule to see electron clouds respond.</p>
         <label class="field slider-field">
-          <span class="field-label">Distance apart = <strong id="separation-readout">${state.separation.toFixed(1)} Å</strong></span>
+          <span class="field-label">Distance = <strong id="separation-readout">${state.separation.toFixed(1)} Å</strong></span>
           <input id="separation-slider" type="range" min="2.5" max="10" step="0.1" value="${state.separation}" aria-label="Molecule separation" />
           <span class="slider-ends"><span>Close</span><span>Far</span></span>
         </label>
@@ -883,7 +964,7 @@ export function bindControls(
       }
 
       <section class="control-block">
-        <h2>View</h2>
+        <h2>View &amp; Overlays</h2>
         <label class="field">
           <span class="field-label">Representation</span>
           <select id="rep-select">
@@ -896,20 +977,12 @@ export function bindControls(
           <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${state.cloudOpacity}" aria-label="Electron cloud visibility" />
           <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
         </label>
-        <p class="help">Slide right to show the electron cloud; left to hide it.</p>
+        ${
+          overlaysHtml
+            ? `<div class="toggles">${overlaysHtml}</div>`
+            : ''
+        }
       </section>
-
-      ${
-        overlaysHtml
-          ? `
-      <section class="control-block">
-        <h2>Overlays</h2>
-        <div class="toggles">
-          ${overlaysHtml}
-        </div>
-      </section>`
-          : ''
-      }
     `
     }
 
