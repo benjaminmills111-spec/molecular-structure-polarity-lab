@@ -1780,4 +1780,30 @@ select {
   font-weight: 700;
 }
 
+/* Compact orientation cards for 3D molecule drag */
+.orient-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.orient-card-head h3 {
+  margin: 0;
+}
+
+.orient-readout {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--accent-2);
+  letter-spacing: 0.02em;
+}
+
+.orient-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
 

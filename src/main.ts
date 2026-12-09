@@ -299,17 +299,20 @@ function patchSliderReadouts() {
   const sep = document.querySelector('#separation-readout')
   if (sep) sep.textContent = `${state.separation.toFixed(1)} Å`
 
-  for (const axis of ['x', 'y', 'z'] as const) {
-    const a = document.querySelector(`#orient-a-${axis}-readout`)
-    if (a) a.textContent = `${Math.round(state.orientationA[axis])}°`
-    const b = document.querySelector(`#orient-b-${axis}-readout`)
-    if (b) b.textContent = `${Math.round(state.orientationB[axis])}°`
+  const aReadout = document.querySelector('#orient-a-readout')
+  if (aReadout) {
+    aReadout.textContent = `${Math.round(state.orientationA.x)}° · ${Math.round(state.orientationA.y)}° · ${Math.round(state.orientationA.z)}°`
+  }
+  const bReadout = document.querySelector('#orient-b-readout')
+  if (bReadout) {
+    bReadout.textContent = `${Math.round(state.orientationB.x)}° · ${Math.round(state.orientationB.y)}° · ${Math.round(state.orientationB.z)}°`
   }
 }
 
 function softRender() {
   const pack = buildScenePack()
   scene.builderActive = isBuilderMode(state.mode)
+  scene.inducedActive = isInducedMode(state.mode)
   scene.update(state, pack.molecules, pack.interaction)
   patchSliderReadouts()
   const legend = document.querySelector('#legend') as HTMLElement | null
@@ -345,6 +348,7 @@ let dragSnapshot: BuilderState | null = null
 function syncBuilderPointer() {
   const building = isBuilderMode(state.mode)
   scene.builderActive = building
+  scene.inducedActive = isInducedMode(state.mode)
   scene.onEmptyClick = building
     ? (pos) => {
         if (!state.builder.atoms.length) {
@@ -396,6 +400,27 @@ function syncBuilderPointer() {
           softRender()
         }
       : null
+  scene.onInducedRotate = isInducedMode(state.mode)
+    ? (side, dx, dy, roll) => {
+        const wrap = (deg: number) => ((deg % 360) + 360) % 360
+        const sens = 0.75
+        const apply = (o: MoleculeOrientation): MoleculeOrientation =>
+          roll
+            ? { ...o, z: wrap(o.z + dx * sens) }
+            : {
+                ...o,
+                y: wrap(o.y + dx * sens),
+                x: wrap(o.x + dy * sens),
+              }
+        if (side === 'A') {
+          state = { ...state, orientationA: apply(state.orientationA) }
+        } else {
+          state = { ...state, orientationB: apply(state.orientationB) }
+        }
+        softRender()
+        patchInteractionInspector()
+      }
+    : null
   scene.onAtomDragEnd = building
     ? () => {
         if (dragSnapshot) {
@@ -467,6 +492,19 @@ const refreshUi = bindControls(app, {
         ...state,
         orientationB: { ...state.orientationB, [axis]: value },
       }
+    }
+    softRender()
+    patchInteractionInspector()
+  },
+  onOrientAction(which, action) {
+    const next = (o: MoleculeOrientation): MoleculeOrientation =>
+      action === 'reset'
+        ? { x: 0, y: 0, z: 0 }
+        : { ...o, y: (o.y + 180) % 360 }
+    if (which === 'A') {
+      state = { ...state, orientationA: next(state.orientationA) }
+    } else {
+      state = { ...state, orientationB: next(state.orientationB) }
     }
     softRender()
     patchInteractionInspector()

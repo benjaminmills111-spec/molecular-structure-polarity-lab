@@ -103,8 +103,12 @@ export class MoleculeScene {
   onAtomDrag: ((index: number, position: Vec3) => void) | null = null
   /** Fired when an atom drag ends (refresh inspector). */
   onAtomDragEnd: (() => void) | null = null
+  /** Fired while dragging Molecule A or B in Dipole Visualizer mode. */
+  onInducedRotate: ((side: 'A' | 'B', dx: number, dy: number, roll: boolean) => void) | null = null
   /** When true, empty clicks place / tools run; orbit still works on drag. */
   builderActive = false
+  /** When true, dragging Molecule A or B rotates that molecule directly in 3D. */
+  inducedActive = false
 
   constructor(container: HTMLElement) {
     this.softParticleTexture = createSoftParticleTexture()
@@ -242,6 +246,8 @@ export class MoleculeScene {
   private pointerDownClient = { x: 0, y: 0 }
   private pointerDownHit: { side: 'A' | 'B'; index: number } | null = null
   private draggingAtom: number | null = null
+  private draggingInduced: 'A' | 'B' | null = null
+  private lastDragClient = { x: 0, y: 0 }
   private readonly workPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
   private readonly planeHit = new THREE.Vector3()
 
@@ -278,6 +284,7 @@ export class MoleculeScene {
     this.pointerDownClient = { x: event.clientX, y: event.clientY }
     this.pointerDownHit = this.hitAtom(event)
     this.draggingAtom = null
+    this.draggingInduced = null
     if (
       this.builderActive &&
       this.pointerDownHit &&
@@ -288,19 +295,47 @@ export class MoleculeScene {
       this.draggingAtom = this.pointerDownHit.index
       this.controls.enabled = false
       this.renderer.domElement.setPointerCapture(event.pointerId)
+    } else if (
+      this.inducedActive &&
+      this.pointerDownHit &&
+      this.onInducedRotate
+    ) {
+      // Start direct 3D rotation of Molecule A or B; orbit disabled until pointer up
+      this.draggingInduced = this.pointerDownHit.side
+      this.lastDragClient = { x: event.clientX, y: event.clientY }
+      this.controls.enabled = false
+      this.renderer.domElement.setPointerCapture(event.pointerId)
+      this.renderer.domElement.style.cursor = 'grabbing'
     }
   }
 
   private onPointerMove = (event: PointerEvent) => {
-    if (this.draggingAtom === null || !this.onAtomDrag) return
-    const pos = this.hitBuildPlane(event)
-    if (!pos) return
-    this.onAtomDrag(this.draggingAtom, pos)
+    if (this.draggingInduced && this.onInducedRotate) {
+      const dx = event.clientX - this.lastDragClient.x
+      const dy = event.clientY - this.lastDragClient.y
+      this.lastDragClient = { x: event.clientX, y: event.clientY }
+      if (dx !== 0 || dy !== 0) {
+        this.onInducedRotate(this.draggingInduced, dx, dy, event.shiftKey)
+      }
+      return
+    }
+    if (this.draggingAtom !== null && this.onAtomDrag) {
+      const pos = this.hitBuildPlane(event)
+      if (!pos) return
+      this.onAtomDrag(this.draggingAtom, pos)
+      return
+    }
+    if (this.inducedActive) {
+      this.renderer.domElement.style.cursor = this.hitAtom(event) ? 'grab' : ''
+    } else if (this.renderer.domElement.style.cursor) {
+      this.renderer.domElement.style.cursor = ''
+    }
   }
 
   private onPointerUp = (event: PointerEvent) => {
-    const wasDragging = this.draggingAtom !== null
-    if (wasDragging) {
+    const wasDraggingAtom = this.draggingAtom !== null
+    const wasDraggingInduced = this.draggingInduced !== null
+    if (wasDraggingAtom || wasDraggingInduced) {
       this.controls.enabled = true
       try {
         this.renderer.domElement.releasePointerCapture(event.pointerId)
@@ -308,13 +343,15 @@ export class MoleculeScene {
         /* already released */
       }
       this.draggingAtom = null
+      this.draggingInduced = null
+      this.renderer.domElement.style.cursor = this.inducedActive && this.hitAtom(event) ? 'grab' : ''
     }
 
     const dx = event.clientX - this.pointerDownClient.x
     const dy = event.clientY - this.pointerDownClient.y
-    // Ignore drag gestures used for orbit / atom move
+    // Ignore drag gestures used for orbit / atom move / 3D molecule rotate
     if (dx * dx + dy * dy > 36) {
-      if (wasDragging) this.onAtomDragEnd?.()
+      if (wasDraggingAtom) this.onAtomDragEnd?.()
       return
     }
 

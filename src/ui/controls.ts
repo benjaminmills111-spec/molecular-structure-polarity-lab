@@ -40,6 +40,7 @@ export interface ControlHandlers {
     axis: keyof MoleculeOrientation,
     value: number,
   ) => void
+  onOrientAction: (which: 'A' | 'B', action: 'flip' | 'reset') => void
   onMode: (mode: LabMode) => void
   onTopTab: (tab: TopTab) => void
   onRepresentation: (rep: Representation) => void
@@ -186,31 +187,22 @@ function moleculeDropdown(
   `
 }
 
-function angleSlider(
-  id: string,
-  label: string,
-  value: number,
-  aria: string,
-): string {
-  return `
-    <label class="field slider-field compact">
-      <span class="field-label">${label} <strong id="${id}-readout">${Math.round(value)}°</strong></span>
-      <input id="${id}" type="range" min="0" max="360" step="5" value="${value}" aria-label="${aria}" />
-    </label>`
-}
-
 function orientCard(
   title: string,
   which: 'A' | 'B',
   orient: MoleculeOrientation,
 ): string {
-  const prefix = which === 'A' ? 'orient-a' : 'orient-b'
+  const id = which === 'A' ? 'orient-a-readout' : 'orient-b-readout'
   return `
     <div class="orient-card">
-      <h3>${title}</h3>
-      ${angleSlider(`${prefix}-x`, 'Tip forward / back', orient.x, `${title} tip forward or back`)}
-      ${angleSlider(`${prefix}-y`, 'Turn left / right', orient.y, `${title} turn left or right`)}
-      ${angleSlider(`${prefix}-z`, 'Roll sideways', orient.z, `${title} roll sideways`)}
+      <div class="orient-card-head">
+        <h3>${title}</h3>
+        <span class="orient-readout" id="${id}">${Math.round(orient.x)}° · ${Math.round(orient.y)}° · ${Math.round(orient.z)}°</span>
+      </div>
+      <div class="orient-actions">
+        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="flip">Flip 180°</button>
+        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="reset">Reset</button>
+      </div>
     </div>`
 }
 
@@ -690,6 +682,14 @@ export function bindControls(
       }
       return
     }
+    const orientBtn = target.closest<HTMLButtonElement>('[data-orient-action]')
+    if (orientBtn) {
+      e.preventDefault()
+      const which = orientBtn.dataset.orientWhich as 'A' | 'B' | undefined
+      const action = orientBtn.dataset.orientAction as 'flip' | 'reset' | undefined
+      if (which && action) handlers.onOrientAction(which, action)
+      return
+    }
     const clear = target.closest('#palette-search-clear')
     if (!clear) return
     e.preventDefault()
@@ -958,6 +958,7 @@ export function bindControls(
           ${orientCard('Molecule A', 'A', state.orientationA)}
           ${orientCard('Molecule B', 'B', state.orientationB)}
         </div>
+        <p class="help">Drag a molecule in 3D to rotate (Shift-drag to roll).</p>
       </section>
       `
           : ''
