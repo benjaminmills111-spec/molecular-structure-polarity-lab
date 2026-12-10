@@ -29,10 +29,12 @@ export interface BuilderBond {
 }
 
 export interface BuilderState {
-  /** Atom 0 is always the single central atom; atoms 1..n are its substituents. */
+  /** Atoms in the builder workspace; atoms[centralAtom] is anchored at [0, 0, 0]. */
   atoms: BuilderAtom[]
-  /** Every bond connects atom 0 to a substituent (single-center star topology). */
+  /** Bonds between atoms. */
   bonds: BuilderBond[]
+  /** Index of the active central atom (centered at the origin). */
+  centralAtom: number
   tool: BuilderTool
   /** Whether clicking the periodic table picks the central atom or a substituent */
   paletteTarget: BuilderPaletteTarget
@@ -45,6 +47,7 @@ export function createEmptyBuilder(): BuilderState {
   return {
     atoms: [],
     bonds: [],
+    centralAtom: 0,
     tool: 'substituent',
     paletteTarget: 'central',
     paletteElement: 'C',
@@ -52,9 +55,17 @@ export function createEmptyBuilder(): BuilderState {
   }
 }
 
+export function centralBondCount(builder: BuilderState): number {
+  if (!builder.atoms.length) return 0
+  const c = builder.centralAtom
+  return builder.bonds.filter((b) => b.a === c || b.b === c).length
+}
+
 export function builderStericCount(builder: BuilderState): number {
   if (!builder.atoms.length) return 0
-  return builder.bonds.length + builder.atoms[0].lonePairs
+  const center = builder.atoms[builder.centralAtom]
+  if (!center) return 0
+  return centralBondCount(builder) + center.lonePairs
 }
 
 export function formulaFromAtoms(atoms: BuilderAtom[]): string {
@@ -107,7 +118,7 @@ export function builderToDef(builder: BuilderState): MoleculeDef {
     molecularGeometry: builder.atoms.length ? 'Custom' : 'Empty',
     bondAngles: [],
     angleLabel: '—',
-    centralAtom: 0,
+    centralAtom: builder.centralAtom,
     atoms: builder.atoms.map((a) => ({
       element: a.element,
       position: [...a.position] as Vec3,
@@ -115,8 +126,7 @@ export function builderToDef(builder: BuilderState): MoleculeDef {
       lonePairDirs: a.lonePairDirs?.map((d) => [...d] as Vec3),
     })),
     bonds: builder.bonds.map((b) => ({ ...b })),
-    notes:
-      'Pick a central atom, attach substituents and lone pairs, then snap to VSEPR.',
+    notes: '',
   }
 }
 
@@ -178,13 +188,16 @@ export function bondLengthReport(builder: BuilderState): BondLengthInfo[] {
   })
 }
 
-function clearSnappedLonePairs(atoms: BuilderAtom[]): BuilderAtom[] {
+function clearSnappedLonePairs(
+  atoms: BuilderAtom[],
+  centerIdx: number,
+): BuilderAtom[] {
   return atoms.map((a, i) =>
-    i === 0 && a.lonePairDirs ? { ...a, lonePairDirs: undefined } : a,
+    i === centerIdx && a.lonePairDirs ? { ...a, lonePairDirs: undefined } : a,
   )
 }
 
-/** Set or replace the single central atom (atom 0 at the origin). */
+/** Set or replace the active central atom's element (at the origin). */
 export function setCentralAtom(
   builder: BuilderState,
   element: string,
@@ -194,13 +207,15 @@ export function setCentralAtom(
       ...builder,
       atoms: [{ element, position: [0, 0, 0], lonePairs: 0 }],
       bonds: [],
-      paletteElement: element === 'H' ? 'H' : 'H',
+      centralAtom: 0,
+      paletteElement: 'H',
       paletteTarget: 'substituent',
       tool: 'substituent',
     }
   }
+  const c = builder.centralAtom
   const atoms = builder.atoms.map((a, i) =>
-    i === 0 ? { ...a, element, lonePairDirs: undefined } : a,
+    i === c ? { ...a, element, lonePairDirs: undefined } : a,
   )
   return {
     ...builder,
@@ -209,21 +224,53 @@ export function setCentralAtom(
   }
 }
 
-/** Pick an uncrowded initial position around the central atom for a new substituent. */
+/**
+ * Promote an existing atom to be the active central atom: translate the entire
+ * molecule rigidly so that `atoms[atomIndex]` sits at `[0, 0, 0]`.
+ */
+export function setActiveCenter(
+  builder: BuilderState,
+  atomIndex: number,
+): BuilderState {
+  if (atomIndex < 0 || atomIndex >= builder.atoms.length) return builder
+  if (atomIndex === builder.centralAtom) return builder
+  const [ox, oy, oz] = builder.atoms[atomIndex].position
+  const atoms = builder.atoms.map((a) => ({
+    ...a,
+    position: [
+      a.position[0] - ox,
+      a.position[1] - oy,
+      a.position[2] - oz,
+    ] as Vec3,
+  }))
+  return {
+    ...builder,
+    atoms,
+    centralAtom: atomIndex,
+    paletteTarget: 'substituent',
+  }
+}
+
+/** Pick an uncrowded initial position around the active central atom for a new substituent. */
 function defaultSubstituentPos(
   builder: BuilderState,
   element: string,
   order: 1 | 2 | 3,
 ): Vec3 {
-  const central = builder.atoms[0]
+  const c = builder.centralAtom
+  const central = builder.atoms[c]
   const len = defaultBondLength(central.element, element, order)
-  const existing = builder.atoms.slice(1).map((a) => {
-    const dx = a.position[0] - central.position[0]
-    const dy = a.position[1] - central.position[1]
-    const dz = a.position[2] - central.position[2]
-    const n = Math.hypot(dx, dy, dz) || 1
-    return [dx / n, dy / n, dz / n] as Vec3
-  })
+  const existing = builder.bonds
+    .filter((b) => b.a === c || b.b === c)
+    .map((b) => builder.atoms[b.a === c ? b.b : b.a])
+    .filter(Boolean)
+    .map((a) => {
+      const dx = a.position[0] - central.position[0]
+      const dy = a.position[1] - central.position[1]
+      const dz = a.position[2] - central.position[2]
+      const n = Math.hypot(dx, dy, dz) || 1
+      return [dx / n, dy / n, dz / n] as Vec3
+    })
 
   // Candidate directions spread around the central atom so each added substituent is clearly visible.
   const candidates: Vec3[] = [
@@ -239,9 +286,9 @@ function defaultSubstituentPos(
 
   let best = candidates[0]
   let bestMinDist = -1
-  for (const c of candidates) {
-    const n = Math.hypot(c[0], c[1], c[2]) || 1
-    const u: Vec3 = [c[0] / n, c[1] / n, c[2] / n]
+  for (const cand of candidates) {
+    const n = Math.hypot(cand[0], cand[1], cand[2]) || 1
+    const u: Vec3 = [cand[0] / n, cand[1] / n, cand[2] / n]
     let minDist = Infinity
     for (const e of existing) {
       const d = Math.hypot(u[0] - e[0], u[1] - e[1], u[2] - e[2])
@@ -260,7 +307,7 @@ function defaultSubstituentPos(
   ]
 }
 
-/** Add a substituent bonded directly to the central atom (atom 0). */
+/** Add a substituent bonded directly to the active central atom. */
 export function addSubstituent(
   builder: BuilderState,
   element: string,
@@ -269,7 +316,8 @@ export function addSubstituent(
   if (!builder.atoms.length) return builder
   if (builderStericCount(builder) >= MAX_STERIC_NUMBER) return builder
 
-  const central = builder.atoms[0]
+  const c = builder.centralAtom
+  const central = builder.atoms[c]
   const order = builder.bondOrder
   let pos: Vec3
   if (position) {
@@ -286,18 +334,18 @@ export function addSubstituent(
   }
 
   const newIndex = builder.atoms.length
-  const atoms = clearSnappedLonePairs([
-    ...builder.atoms,
-    { element, position: pos, lonePairs: 0 },
-  ])
+  const atoms = clearSnappedLonePairs(
+    [...builder.atoms, { element, position: pos, lonePairs: 0 }],
+    c,
+  )
   return {
     ...builder,
     atoms,
-    bonds: [...builder.bonds, { a: 0, b: newIndex, order }],
+    bonds: [...builder.bonds, { a: c, b: newIndex, order }],
   }
 }
 
-/** Set lone pairs on an atom (central atom clamped to VSEPR steric limit; substituents 0–3). */
+/** Set lone pairs on an atom (active central atom clamped to VSEPR steric limit; others 0–3). */
 export function setAtomLonePairs(
   builder: BuilderState,
   atomIndex: number,
@@ -305,10 +353,10 @@ export function setAtomLonePairs(
 ): BuilderState {
   if (atomIndex < 0 || atomIndex >= builder.atoms.length) return builder
   const maxLp =
-    atomIndex === 0
+    atomIndex === builder.centralAtom
       ? Math.min(
           MAX_CENTRAL_LONE_PAIRS,
-          Math.max(0, MAX_STERIC_NUMBER - builder.bonds.length),
+          Math.max(0, MAX_STERIC_NUMBER - centralBondCount(builder)),
         )
       : MAX_CENTRAL_LONE_PAIRS
   const next = Math.max(0, Math.min(maxLp, Math.round(count)))
@@ -319,30 +367,47 @@ export function setAtomLonePairs(
   return { ...builder, atoms }
 }
 
-/** Move a substituent atom (central atom 0 stays anchored at the origin). */
+/** Move a non-central atom (active central atom stays anchored at the origin). */
 export function moveAtom(
   builder: BuilderState,
   index: number,
   position: Vec3,
 ): BuilderState {
-  if (index <= 0 || index >= builder.atoms.length) return builder
+  if (index < 0 || index >= builder.atoms.length || index === builder.centralAtom) {
+    return builder
+  }
   const atoms = clearSnappedLonePairs(
     builder.atoms.map((a, i) =>
       i === index ? { ...a, position: [...position] as Vec3 } : a,
     ),
+    builder.centralAtom,
   )
   return { ...builder, atoms }
 }
 
-/** Remove a substituent; removing atom 0 clears the workspace. */
+/** Remove an atom; if removing the active center, promote a remaining neighbor and re-center. */
 export function removeAtom(builder: BuilderState, index: number): BuilderState {
   if (index < 0 || index >= builder.atoms.length) return builder
-  if (index === 0) {
+  if (builder.atoms.length <= 1) {
     return createEmptyBuilder()
   }
-  const atoms = clearSnappedLonePairs(
-    builder.atoms.filter((_, i) => i !== index),
-  )
+
+  let nextCenter = builder.centralAtom
+  if (index === builder.centralAtom) {
+    const neighborBond = builder.bonds.find((b) => b.a === index || b.b === index)
+    const rawNext = neighborBond
+      ? neighborBond.a === index
+        ? neighborBond.b
+        : neighborBond.a
+      : index === 0
+        ? 1
+        : 0
+    nextCenter = rawNext > index ? rawNext - 1 : rawNext
+  } else if (index < builder.centralAtom) {
+    nextCenter = builder.centralAtom - 1
+  }
+
+  let atoms = builder.atoms.filter((_, i) => i !== index)
   const bonds = builder.bonds
     .filter((b) => b.a !== index && b.b !== index)
     .map((b) => ({
@@ -350,10 +415,26 @@ export function removeAtom(builder: BuilderState, index: number): BuilderState {
       a: b.a > index ? b.a - 1 : b.a,
       b: b.b > index ? b.b - 1 : b.b,
     }))
+
+  // Re-center if the active center changed
+  if (index === builder.centralAtom && atoms[nextCenter]) {
+    const [ox, oy, oz] = atoms[nextCenter].position
+    atoms = atoms.map((a) => ({
+      ...a,
+      position: [
+        a.position[0] - ox,
+        a.position[1] - oy,
+        a.position[2] - oz,
+      ] as Vec3,
+    }))
+  }
+
+  atoms = clearSnappedLonePairs(atoms, nextCenter)
   return {
     ...builder,
     atoms,
     bonds,
+    centralAtom: nextCenter,
   }
 }
 
@@ -363,7 +444,8 @@ export function snapBondToTypical(
 ): BuilderState {
   const bond = builder.bonds[bondIndex]
   if (!bond) return builder
-  const centerIdx = bond.a === 0 ? bond.a : bond.b
+  const c = builder.centralAtom
+  const centerIdx = bond.a === c ? bond.a : bond.b === c ? bond.b : bond.a
   const subIdx = centerIdx === bond.a ? bond.b : bond.a
   const pa = builder.atoms[centerIdx].position
   const pb = builder.atoms[subIdx].position

@@ -10,6 +10,7 @@ import {
   removeAtom,
   resolveBuilder,
   setAtomLonePairs,
+  setActiveCenter,
   setBondOrder,
   setCentralAtom,
   snapBondToTypical,
@@ -28,6 +29,7 @@ import {
   type WorldPlacement,
 } from './model/interaction'
 import { computePolarity, partialCharges } from './model/polarity'
+import { composeOrientation } from './model/orientation'
 import {
   DEFAULT_ORIENTATION,
   isBuilderMode,
@@ -42,7 +44,7 @@ import {
   type TopTab,
 } from './model/types'
 import { MoleculeScene, type SceneMolecule } from './scene/MoleculeScene'
-import { bindControls, mountShell } from './ui/controls'
+import { bindControls, mountShell, orientReadoutHtml } from './ui/controls'
 
 const ALL_MODES: LabMode[] = [
   'geometry',
@@ -300,13 +302,9 @@ function patchSliderReadouts() {
   if (sep) sep.textContent = `${state.separation.toFixed(1)} Å`
 
   const aReadout = document.querySelector('#orient-a-readout')
-  if (aReadout) {
-    aReadout.textContent = `${Math.round(state.orientationA.x)}° · ${Math.round(state.orientationA.y)}° · ${Math.round(state.orientationA.z)}°`
-  }
+  if (aReadout) aReadout.innerHTML = orientReadoutHtml(state.orientationA)
   const bReadout = document.querySelector('#orient-b-readout')
-  if (bReadout) {
-    bReadout.textContent = `${Math.round(state.orientationB.x)}° · ${Math.round(state.orientationB.y)}° · ${Math.round(state.orientationB.z)}°`
-  }
+  if (bReadout) bReadout.innerHTML = orientReadoutHtml(state.orientationB)
 }
 
 function softRender() {
@@ -339,6 +337,14 @@ function patchInteractionInspector() {
   setText('inspect-warp-a', `${ix.warpA.toFixed(2)} Å`)
   setText('inspect-warp-b', `${ix.warpB.toFixed(2)} Å`)
   setText('inspect-summary', ix.summary)
+  const hbondBox = document.querySelector<HTMLElement>('#inspect-hbond')
+  if (hbondBox) {
+    const hasHb = ix.hydrogenBonds.length > 0
+    hbondBox.hidden = !hasHb
+    if (hasHb) {
+      setText('inspect-hbond-dist', `${ix.hydrogenBonds[0].distance.toFixed(1)} Å`)
+    }
+  }
   const tip = document.querySelector('.inspector .notes')
   if (tip) tip.textContent = ix.tip
 }
@@ -401,17 +407,14 @@ function syncBuilderPointer() {
         }
       : null
   scene.onInducedRotate = isInducedMode(state.mode)
-    ? (side, dx, dy, roll) => {
-        const wrap = (deg: number) => ((deg % 360) + 360) % 360
-        const sens = 0.75
-        const apply = (o: MoleculeOrientation): MoleculeOrientation =>
-          roll
-            ? { ...o, z: wrap(o.z + dx * sens) }
-            : {
-                ...o,
-                y: wrap(o.y + dx * sens),
-                x: wrap(o.x + dy * sens),
-              }
+    ? (side, rotations) => {
+        const apply = (o: MoleculeOrientation): MoleculeOrientation => {
+          let v: Vec3 = [o.x, o.y, o.z]
+          for (const r of rotations) {
+            v = composeOrientation(v, r.axis, r.angle)
+          }
+          return { x: v[0], y: v[1], z: v[2] }
+        }
         if (side === 'A') {
           state = { ...state, orientationA: apply(state.orientationA) }
         } else {
@@ -419,6 +422,14 @@ function syncBuilderPointer() {
         }
         softRender()
         patchInteractionInspector()
+      }
+    : null
+  scene.onBondClick = building
+    ? (bondIndex) => {
+        const bond = state.builder.bonds[bondIndex]
+        if (!bond) return
+        const nextOrder = ((bond.order % 3) + 1) as 1 | 2 | 3
+        commitBuilder(setBondOrder(state.builder, bondIndex, nextOrder))
       }
     : null
   scene.onAtomDragEnd = building
@@ -497,10 +508,16 @@ const refreshUi = bindControls(app, {
     patchInteractionInspector()
   },
   onOrientAction(which, action) {
-    const next = (o: MoleculeOrientation): MoleculeOrientation =>
-      action === 'reset'
-        ? { x: 0, y: 0, z: 0 }
-        : { ...o, y: (o.y + 180) % 360 }
+    // Flip turns 180° about world Y; Snap rounds each angle to the nearest 90°.
+    const snap90 = (deg: number) => (((Math.round(deg / 90) * 90) % 360) + 360) % 360
+    const next = (o: MoleculeOrientation): MoleculeOrientation => {
+      if (action === 'reset') return { x: 0, y: 0, z: 0 }
+      if (action === 'snap') {
+        return { x: snap90(o.x), y: snap90(o.y), z: snap90(o.z) }
+      }
+      const v = composeOrientation([o.x, o.y, o.z], [0, 1, 0], Math.PI)
+      return { x: v[0], y: v[1], z: v[2] }
+    }
     if (which === 'A') {
       state = { ...state, orientationA: next(state.orientationA) }
     } else {
@@ -558,9 +575,10 @@ const refreshUi = bindControls(app, {
   },
   onBuilderElement(element) {
     if (!state.builder.atoms.length || state.builder.paletteTarget === 'central') {
-      commitBuilder(setCentralAtom(state.builder, element), {
+      const next = setCentralAtom(state.builder, element)
+      commitBuilder(next, {
         selectedSide: 'A',
-        selectedAtom: 0,
+        selectedAtom: next.centralAtom,
         selectedBond: null,
       })
       return
@@ -574,6 +592,13 @@ const refreshUi = bindControls(app, {
       },
     }
     render()
+  },
+  onBuilderSetActiveCenter(atomIndex) {
+    commitBuilder(setActiveCenter(state.builder, atomIndex), {
+      selectedSide: 'A',
+      selectedAtom: atomIndex,
+      selectedBond: null,
+    })
   },
   onBuilderAddSubstituent() {
     if (state.builder.paletteTarget !== 'substituent') return

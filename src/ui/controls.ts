@@ -5,14 +5,15 @@ import {
 } from '../data/elements'
 import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
 import {
-  bondLengthReport,
   builderStericCount,
+  centralBondCount,
   MAX_CENTRAL_LONE_PAIRS,
   MAX_STERIC_NUMBER,
   type BuilderPaletteTarget,
   type BuilderTool,
 } from '../model/builder'
 import { stericSummary, suggestVsepr } from '../model/builderSmart'
+import { renderLewisSvg } from './lewisSvg'
 import type { ResolvedMolecule } from '../model/geometry'
 import { formatAngleList, measuredAngles } from '../model/geometry'
 import type { InteractionResult } from '../model/interaction'
@@ -40,7 +41,7 @@ export interface ControlHandlers {
     axis: keyof MoleculeOrientation,
     value: number,
   ) => void
-  onOrientAction: (which: 'A' | 'B', action: 'flip' | 'reset') => void
+  onOrientAction: (which: 'A' | 'B', action: 'flip' | 'snap' | 'reset') => void
   onMode: (mode: LabMode) => void
   onTopTab: (tab: TopTab) => void
   onRepresentation: (rep: Representation) => void
@@ -50,6 +51,7 @@ export interface ControlHandlers {
   onBuilderTool: (tool: BuilderTool) => void
   onBuilderPaletteTarget: (target: BuilderPaletteTarget) => void
   onBuilderElement: (element: string) => void
+  onBuilderSetActiveCenter: (atomIndex: number) => void
   onBuilderAddSubstituent: () => void
   onBuilderLonePairs: (count: number) => void
   onBuilderBondOrder: (order: 1 | 2 | 3) => void
@@ -68,7 +70,7 @@ const MODE_LABELS: Record<LabMode, string> = {
   bonds: 'Bonds',
   polarity: 'Polarity',
   explore: 'Explore',
-  induced: 'Dipole Visualizer',
+  induced: 'Intermolecular Force Visualizer',
   builder: 'Molecule Builder',
 }
 
@@ -76,7 +78,7 @@ const TOP_TAB_ORDER: TopTab[] = ['visualizer', 'induced', 'builder']
 
 const TOP_TAB_LABELS: Record<TopTab, string> = {
   visualizer: 'Molecule Visualizer',
-  induced: 'Dipole Visualizer',
+  induced: 'Intermolecular Force Visualizer',
   builder: 'Molecule Builder',
 }
 
@@ -187,6 +189,43 @@ function moleculeDropdown(
   `
 }
 
+/**
+ * Fixed-width X / Y / Z angle chips. Each chip has a set width in monospace
+ * characters, so the line keeps its layout as the degrees change.
+ */
+export function orientReadoutHtml(orient: MoleculeOrientation): string {
+  const chip = (axis: string, deg: number) =>
+    `<span class="orient-chip">${axis} ${Math.round(deg) % 360}°</span>`
+  return chip('X', orient.x) + chip('Y', orient.y) + chip('Z', orient.z)
+}
+
+function centralStericInfo(resolved: ResolvedMolecule): {
+  steric: number
+  bonded: number
+  lonePairs: number
+  hybridization: string
+} | null {
+  if (resolved.atoms.length < 3) return null
+  const centerIdx = resolved.def.centralAtom
+  const center = resolved.atoms[centerIdx]
+  if (!center) return null
+  const bonded = resolved.bonds.filter(
+    (b) => b.a === centerIdx || b.b === centerIdx,
+  ).length
+  const lonePairs = center.lonePairs
+  const steric = bonded + lonePairs
+  const hybridMap: Record<number, string> = {
+    2: 'sp',
+    3: 'sp²',
+    4: 'sp³',
+    5: 'sp³d',
+    6: 'sp³d²',
+  }
+  const hybridization = hybridMap[steric]
+  if (!hybridization) return null
+  return { steric, bonded, lonePairs, hybridization }
+}
+
 function orientCard(
   title: string,
   which: 'A' | 'B',
@@ -197,17 +236,20 @@ function orientCard(
     <div class="orient-card">
       <div class="orient-card-head">
         <h3>${title}</h3>
-        <span class="orient-readout" id="${id}">${Math.round(orient.x)}° · ${Math.round(orient.y)}° · ${Math.round(orient.z)}°</span>
+        <div class="orient-readout" id="${id}">${orientReadoutHtml(orient)}</div>
       </div>
       <div class="orient-actions">
-        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="flip">Flip 180°</button>
-        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="reset">Reset</button>
+        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="flip" title="Flip 180° around the vertical axis">Flip 180°</button>
+        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="snap" title="Snap X, Y, Z to the nearest 90°">Snap 90°</button>
+        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="reset" title="Reset orientation to 0°">Reset</button>
       </div>
     </div>`
 }
 
 /** Survives panel re-renders so typing isn't wiped when an element is picked. */
 let paletteSearchQuery = ''
+/** Remembers whether the full periodic table dropdown is expanded. */
+let periodicTableOpen = false
 
 /** Alternate spellings / nicknames → canonical lowercase name tokens. */
 const NAME_ALIASES: Record<string, string[]> = {
@@ -369,24 +411,32 @@ function paletteHtml(selected: string): string {
         ${commons}
       </div>
     </div>
-    <label class="field palette-search-field">
-      <span class="field-label">Find element</span>
-      <div class="palette-search-row">
-        <input id="palette-search" type="search" value="${escapedQuery}"
-          placeholder="Fe, iron, 26…" autocomplete="off" spellcheck="false"
-          aria-label="Search periodic table" aria-controls="palette-search-results" />
-        <button type="button" class="palette-search-clear" id="palette-search-clear"
-          title="Clear search" aria-label="Clear search" ${paletteSearchQuery ? '' : 'hidden'}>×</button>
-      </div>
-      <p class="help palette-search-hint">Type a symbol, name, or atomic number. Press Enter to pick the top match.</p>
-    </label>
-    <div id="palette-search-results" class="palette-search-results" hidden></div>
-    <div class="builder-table-wrap" id="builder-table-wrap">
-      <div class="builder-palette" role="listbox" aria-label="Periodic table">
-        ${main}
-      </div>
-      <div class="builder-palette builder-fblock" role="listbox" aria-label="Lanthanides and actinides">
-        ${fblock}
+    <div class="pt-dropdown ${periodicTableOpen ? 'is-open' : ''}">
+      <button type="button" class="pt-dropdown-toggle" data-toggle-pt aria-expanded="${periodicTableOpen}">
+        <span>Full periodic table</span>
+        <span class="hud-select-caret" aria-hidden="true">▾</span>
+      </button>
+      <div class="pt-dropdown-body" ${periodicTableOpen ? '' : 'hidden'}>
+        <label class="field palette-search-field">
+          <span class="field-label">Find element</span>
+          <div class="palette-search-row">
+            <input id="palette-search" type="search" value="${escapedQuery}"
+              placeholder="Fe, iron, 26…" autocomplete="off" spellcheck="false"
+              aria-label="Search periodic table" aria-controls="palette-search-results" />
+            <button type="button" class="palette-search-clear" id="palette-search-clear"
+              title="Clear search" aria-label="Clear search" ${paletteSearchQuery ? '' : 'hidden'}>×</button>
+          </div>
+          <p class="help palette-search-hint">Type a symbol, name, or atomic number. Press Enter to pick the top match.</p>
+        </label>
+        <div id="palette-search-results" class="palette-search-results" hidden></div>
+        <div class="builder-table-wrap" id="builder-table-wrap">
+          <div class="builder-palette" role="listbox" aria-label="Periodic table">
+            ${main}
+          </div>
+          <div class="builder-palette builder-fblock" role="listbox" aria-label="Lanthanides and actinides">
+            ${fblock}
+          </div>
+        </div>
       </div>
     </div>`
 }
@@ -506,7 +556,7 @@ export function bindControls(
 
   const onBuilderClick = (e: Event) => {
     const t = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-lp], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
+      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-make-center], [data-builder-lp], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
     )
     if (!t) return
     if (t.dataset.builderTool) {
@@ -524,6 +574,12 @@ export function bindControls(
       handlers.onBuilderBondOrder(
         parseInt(t.dataset.builderBondOrder, 10) as 1 | 2 | 3,
       )
+    }
+    if (t.hasAttribute('data-builder-make-center')) {
+      handlers.onBuilderSetActiveCenter(
+        parseInt(t.getAttribute('data-builder-make-center')!, 10),
+      )
+      return
     }
     if (t.hasAttribute('data-builder-add-sub')) {
       handlers.onBuilderAddSubstituent()
@@ -686,8 +742,21 @@ export function bindControls(
     if (orientBtn) {
       e.preventDefault()
       const which = orientBtn.dataset.orientWhich as 'A' | 'B' | undefined
-      const action = orientBtn.dataset.orientAction as 'flip' | 'reset' | undefined
+      const action = orientBtn.dataset.orientAction as 'flip' | 'snap' | 'reset' | undefined
       if (which && action) handlers.onOrientAction(which, action)
+      return
+    }
+    const ptToggle = target.closest<HTMLButtonElement>('[data-toggle-pt]')
+    if (ptToggle) {
+      e.preventDefault()
+      periodicTableOpen = !periodicTableOpen
+      const wrap = ptToggle.closest<HTMLElement>('.pt-dropdown')
+      if (wrap) {
+        wrap.classList.toggle('is-open', periodicTableOpen)
+        ptToggle.setAttribute('aria-expanded', String(periodicTableOpen))
+        const body = wrap.querySelector<HTMLElement>('.pt-dropdown-body')
+        if (body) body.hidden = !periodicTableOpen
+      }
       return
     }
     const clear = target.closest('#palette-search-clear')
@@ -757,7 +826,6 @@ export function bindControls(
         : null
     const angles = measuredAngles(resolved)
     const molB = MOLECULES.find((m) => m.id === state.moleculeBId)
-    const bondReport = builder ? bondLengthReport(state.builder) : []
     const vsepr = builder ? suggestVsepr(state.builder) : null
     const customOpt = state.customMolecule
       ? {
@@ -780,7 +848,8 @@ export function bindControls(
       .join('')
 
     if (builder) {
-      const centralAtom = state.builder.atoms[0] ?? null
+      const centralIdx = state.builder.centralAtom
+      const centralAtom = state.builder.atoms[centralIdx] ?? null
       const steric = builderStericCount(state.builder)
       const hasCentral = centralAtom !== null
       const pickingSub = state.builder.paletteTarget === 'substituent'
@@ -790,21 +859,22 @@ export function bindControls(
         state.selectedAtom !== null &&
         state.selectedAtom < state.builder.atoms.length
           ? state.selectedAtom
-          : 0
+          : centralIdx
       const lpAtom = state.builder.atoms[lpTargetIdx] ?? null
       const lpCount = lpAtom?.lonePairs ?? 0
       const maxLp =
-        lpTargetIdx === 0
+        lpTargetIdx === centralIdx
           ? Math.min(
               MAX_CENTRAL_LONE_PAIRS,
-              Math.max(0, MAX_STERIC_NUMBER - state.builder.bonds.length),
+              Math.max(0, MAX_STERIC_NUMBER - centralBondCount(state.builder)),
             )
           : MAX_CENTRAL_LONE_PAIRS
       const lpTargetLabel = lpAtom
-        ? lpTargetIdx === 0
+        ? lpTargetIdx === centralIdx
           ? `${lpAtom.element} (center)`
           : `${lpAtom.element} (atom ${lpTargetIdx + 1})`
         : 'atom'
+      const canMakeCenter = hasCentral && lpAtom !== null && lpTargetIdx !== centralIdx
       const canAddSub = hasCentral && pickingSub && steric < MAX_STERIC_NUMBER
       const activePaletteEl =
         !pickingSub && centralAtom
@@ -834,11 +904,17 @@ export function bindControls(
               <button type="button" class="tool-btn ${state.builder.bondOrder === 3 ? 'active' : ''}"
                 data-builder-bond-order="3">≡ Triple</button>
             </div>
+            <p class="help bond-type-note">Tip: click a bond in 3D to cycle its order.</p>
             <button type="button" class="primary-btn" data-builder-add-sub ${canAddSub ? '' : 'disabled'}>
               + Add ${state.builder.paletteElement}
             </button>
           </div>`
               : `<p class="help">${hasCentral ? 'Pick an element above to change the central atom, or switch to Substituent.' : 'Pick an element above to set the central atom.'}</p>`
+          }
+          ${
+            canMakeCenter && lpAtom
+              ? `<button type="button" class="primary-btn" data-builder-make-center="${lpTargetIdx}">Set ${lpAtom.element} as central atom</button>`
+              : ''
           }
           <div class="builder-lp-row">
             <span class="field-label">Lone pairs · ${lpTargetLabel}</span>
@@ -880,20 +956,13 @@ export function bindControls(
               Visualizer
             </button>
             <button type="button" class="tool-btn" data-builder-load-induced ${canLoad ? '' : 'disabled'}>
-              Dipole Visualizer
+              IMF Visualizer
             </button>
           </div>
         </section>
 
         <section class="control-block">
           <h2>View &amp; Overlays</h2>
-          <label class="field">
-            <span class="field-label">Representation</span>
-            <select id="rep-select">
-              <option value="ballStick" ${state.representation === 'ballStick' ? 'selected' : ''}>Ball-and-stick</option>
-              <option value="spaceFill" ${state.representation === 'spaceFill' ? 'selected' : ''}>Space-filling</option>
-            </select>
-          </label>
           <label class="field slider-field">
             <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(state.cloudOpacity * 100)}%</strong></span>
             <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${state.cloudOpacity}" aria-label="Electron cloud visibility" />
@@ -1000,7 +1069,30 @@ export function bindControls(
         `
         : ''
 
+    const hbondCallout =
+      induced && interaction
+        ? `
+      <div id="inspect-hbond" class="hbond-callout" ${interaction.hydrogenBonds.length ? '' : 'hidden'}>
+        <strong class="hbond-title">Hydrogen bonding (<span id="inspect-hbond-dist">${interaction.hydrogenBonds[0] ? `${interaction.hydrogenBonds[0].distance.toFixed(1)} Å` : ''}</span>)</strong>
+        <p>An H on N, O, or F strongly attracts a lone pair on a nearby N, O, or F, making it stronger than regular dipole attractions.</p>
+      </div>`
+        : ''
+
+    const stericInfo = !induced && !builder ? centralStericInfo(resolved) : null
+
     right.innerHTML = `
+      ${
+        !induced
+          ? `
+      <section class="control-block lewis-block">
+        <h2>Lewis Structure</h2>
+        <div class="lewis-card">
+          ${renderLewisSvg(resolved)}
+        </div>
+      </section>
+      `
+          : ''
+      }
       <section class="control-block inspector">
         <h2>Inspector</h2>
         <dl class="facts">
@@ -1018,6 +1110,13 @@ export function bindControls(
               : `
             <div><dt>Electron geometry</dt><dd>${def.electronGeometry}</dd></div>
             <div><dt>Molecular geometry</dt><dd>${def.molecularGeometry}</dd></div>
+            ${
+              stericInfo
+                ? `
+            <div><dt>Hybridization</dt><dd><span class="hybrid-badge">${stericInfo.hybridization}</span></dd></div>
+            <div><dt>Steric domains</dt><dd>${stericInfo.steric} <span class="steric-detail">(${stericInfo.bonded} bond + ${stericInfo.lonePairs} lone)</span></dd></div>`
+                : ''
+            }
           `
           }
           ${
@@ -1071,42 +1170,6 @@ export function bindControls(
             : ''
         }
         ${
-          builder && bondReport.length
-            ? `
-          <div class="bond-report">
-            <h3>Bond lengths</h3>
-            <ul>
-              ${bondReport
-                .map((b) => {
-                  const kind =
-                    b.order === 1 ? 'single' : b.order === 2 ? 'double' : 'triple'
-                  const delta = b.measured - b.typical
-                  return `<li>
-                    <div class="bond-line">
-                      <strong>${b.label}</strong>
-                      <span class="bond-kind">${kind}</span>
-                    </div>
-                    <div class="bond-metrics">
-                      <span>Yours ${b.measured.toFixed(2)} Å</span>
-                      <span>Typical ${b.typical.toFixed(2)} Å</span>
-                      <span class="${Math.abs(delta) > 0.15 ? 'bond-off' : 'bond-ok'}">${
-                        delta >= 0 ? '+' : ''
-                      }${delta.toFixed(2)} Å</span>
-                    </div>
-                    <div class="bond-actions">
-                      <button type="button" data-set-order="1" data-bond-index="${b.index}">1×</button>
-                      <button type="button" data-set-order="2" data-bond-index="${b.index}">2×</button>
-                      <button type="button" data-set-order="3" data-bond-index="${b.index}">3×</button>
-                      <button type="button" data-snap-bond="${b.index}">Snap to typical</button>
-                    </div>
-                  </li>`
-                })
-                .join('')}
-            </ul>
-          </div>`
-            : ''
-        }
-        ${
           selected
             ? `
           <div class="selected-atom">
@@ -1121,23 +1184,20 @@ export function bindControls(
           </div>`
             : ''
         }
-        <p class="notes">${
-          builder
-            ? def.notes
-            : induced && interaction
-              ? interaction.tip
+        ${
+          induced
+            ? ''
+            : builder
+              ? showPolarity && resolved.atoms.length >= 2
+                ? `<p class="verdict">${polarity.verdict}</p>`
+                : ''
               : def.notes
-        }</p>
-        ${
-          showPolarity && !induced && resolved.atoms.length >= 2
-            ? `<p class="verdict">${polarity.verdict}</p>`
-            : ''
+                ? `<p class="verdict">${def.notes}</p>`
+                : showPolarity && resolved.atoms.length >= 2
+                  ? `<p class="verdict">${polarity.verdict}</p>`
+                  : ''
         }
-        ${
-          induced && interaction
-            ? `<p class="verdict" id="inspect-summary">${interaction.summary}</p>`
-            : ''
-        }
+        ${hbondCallout}
         ${
           builder && !state.builder.atoms.length
             ? `<p class="verdict">Choose an element and click the workspace to place your first atom.</p>`

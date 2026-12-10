@@ -8,6 +8,17 @@ export interface WorldPlacement {
   rotation: Vec3
 }
 
+export interface HydrogenBond {
+  /** World-space position (Å) of the donor H atom */
+  hPos: Vec3
+  /** World-space position (Å) of the acceptor N/O/F atom */
+  acceptorPos: Vec3
+  /** Distance H···Acceptor in Å */
+  distance: number
+  donorElement: string
+  acceptorElement: string
+}
+
 export interface InteractionResult {
   /** Induced charge shift per atom for molecule A / B */
   chargesA: number[]
@@ -33,6 +44,8 @@ export interface InteractionResult {
   warpA: number
   warpB: number
   closestApproach: number
+  /** Detected H-bonds (H bonded to N/O/F within ~3.5 Å of a lone pair on N/O/F) */
+  hydrogenBonds: HydrogenBond[]
   summary: string
   tip: string
 }
@@ -324,8 +337,12 @@ export function computeInteraction(
           ? 'Moderate'
           : 'Strong'
 
+  const hydrogenBonds = detectHydrogenBonds(molA, worldA, molB, worldB)
+
   let interactionType: string
-  if (basePolA.isPolar && basePolB.isPolar) {
+  if (hydrogenBonds.length > 0) {
+    interactionType = 'Hydrogen bonding'
+  } else if (basePolA.isPolar && basePolB.isPolar) {
     interactionType = 'Dipole–dipole'
   } else if (basePolA.isPolar || basePolB.isPolar) {
     interactionType = 'Induced dipole'
@@ -334,19 +351,15 @@ export function computeInteraction(
   }
 
   let summary: string
-  let tip: string
+  const tip = ''
   if (strengthCurve < 0.08) {
     summary = 'Far apart — little cloud warping yet.'
-    tip = 'Move the pair closer to see induction.'
   } else if (strengthCurve < 0.28) {
     summary = 'Weak induction — clouds begin to lean.'
-    tip = 'Aim a δ+ end toward the other molecule.'
   } else if (strengthCurve < 0.55) {
     summary = 'Clear induction — density piles up toward δ+.'
-    tip = 'Compare which cloud leans more.'
   } else {
     summary = 'Strong induction — clouds squash and stretch.'
-    tip = ''
   }
 
   return {
@@ -364,14 +377,78 @@ export function computeInteraction(
     warpA,
     warpB,
     closestApproach: Math.round(closest * 100) / 100,
+    hydrogenBonds,
     summary,
     tip,
   }
 }
 
+const HBOND_ELEMENTS = new Set(['N', 'O', 'F'])
+const HBOND_MAX_DIST = 3.5
+
+/**
+ * Detects hydrogen bonds between two molecules: an H atom covalently bonded to
+ * N, O, or F approaching a lone-pair-bearing N, O, or F on the partner within ~3.5 Å.
+ */
+function detectHydrogenBonds(
+  molA: ResolvedMolecule,
+  worldA: Vec3[],
+  molB: ResolvedMolecule,
+  worldB: Vec3[],
+): HydrogenBond[] {
+  const found: HydrogenBond[] = []
+
+  const scan = (
+    donorMol: ResolvedMolecule,
+    donorWorld: Vec3[],
+    accMol: ResolvedMolecule,
+    accWorld: Vec3[],
+  ) => {
+    for (let i = 0; i < donorMol.atoms.length; i++) {
+      const hAtom = donorMol.atoms[i]
+      if (hAtom.element !== 'H') continue
+      // Find the heavy atom covalently bonded to this H
+      let donorEl: string | null = null
+      for (const b of donorMol.bonds) {
+        const other = b.a === hAtom.index ? b.b : b.b === hAtom.index ? b.a : -1
+        if (other >= 0) {
+          const el = donorMol.atoms[other]?.element
+          if (el && HBOND_ELEMENTS.has(el)) {
+            donorEl = el
+            break
+          }
+        }
+      }
+      if (!donorEl) continue
+
+      const hp = donorWorld[i]
+      for (let j = 0; j < accMol.atoms.length; j++) {
+        const acc = accMol.atoms[j]
+        if (!HBOND_ELEMENTS.has(acc.element) || acc.lonePairs <= 0) continue
+        const ap = accWorld[j]
+        const d = Math.hypot(hp[0] - ap[0], hp[1] - ap[1], hp[2] - ap[2])
+        if (d <= HBOND_MAX_DIST) {
+          found.push({
+            hPos: hp,
+            acceptorPos: ap,
+            distance: Math.round(d * 100) / 100,
+            donorElement: donorEl,
+            acceptorElement: acc.element,
+          })
+        }
+      }
+    }
+  }
+
+  scan(molA, worldA, molB, worldB)
+  scan(molB, worldB, molA, worldA)
+  found.sort((a, b) => a.distance - b.distance)
+  return found.slice(0, 2)
+}
+
 function inducePolarity(
   mol: ResolvedMolecule,
-  placement: WorldPlacement,
+  _placement: WorldPlacement,
   base: PolarityResult,
   myWorld: Vec3[],
   neighborWorld: Vec3[],
@@ -402,24 +479,23 @@ function inducePolarity(
     (-fz / flen) * inducedScale,
   ]
 
-  const rotatedNet = rotateLocal(base.netDipole, placement.rotation)
+  // The permanent dipole is kept in the molecule's reference frame so that
+  // flipping / turning the molecule never changes the arrow. Only the induced
+  // (neighbor-driven) part depends on the current geometry.
   const worldNet: Vec3 = [
-    rotatedNet[0] + induced[0],
-    rotatedNet[1] + induced[1],
-    rotatedNet[2] + induced[2],
+    base.netDipole[0] + induced[0],
+    base.netDipole[1] + induced[1],
+    base.netDipole[2] + induced[2],
   ]
 
-  const bondDipoles = base.bondDipoles.map((d) => {
-    const rv = rotateLocal(d.vector, placement.rotation)
-    return {
-      ...d,
-      vector: [
-        rv[0] + induced[0] * 0.4,
-        rv[1] + induced[1] * 0.4,
-        rv[2] + induced[2] * 0.4,
-      ] as Vec3,
-    }
-  })
+  const bondDipoles = base.bondDipoles.map((d) => ({
+    ...d,
+    vector: [
+      d.vector[0] + induced[0] * 0.4,
+      d.vector[1] + induced[1] * 0.4,
+      d.vector[2] + induced[2] * 0.4,
+    ] as Vec3,
+  }))
 
   const netMagnitude = Math.hypot(...worldNet)
   return {

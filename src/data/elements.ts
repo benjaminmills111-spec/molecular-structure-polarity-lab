@@ -1799,7 +1799,7 @@ export const ELEMENTS: Record<string, ElementInfo> = {
 
 /** Common teaching elements — quick picks in Molecule Builder. */
 export const COMMON_ELEMENTS = [
-  'H', 'C', 'N', 'O', 'F', 'P', 'S', 'Cl', 'Br', 'I', 'Na', 'K', 'Mg', 'Ca', 'Fe', 'Cu', 'Zn', 'B', 'Si', 'Al',
+  'H', 'B', 'C', 'N', 'O', 'F', 'Si', 'P', 'S', 'Cl', 'Br', 'I', 'Xe',
 ] as const
 
 export const ELEMENT_LIST = Object.values(ELEMENTS).sort(

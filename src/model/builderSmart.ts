@@ -30,19 +30,45 @@ export interface VseprSuggestion {
   canSnap: boolean
 }
 
-function ligandsOfCentral(bonds: BuilderBond[]): number[] {
+function ligandsOfCentral(bonds: BuilderBond[], center: number): number[] {
   const ids: number[] = []
   for (const b of bonds) {
-    if (b.a === 0) ids.push(b.b)
-    else if (b.b === 0) ids.push(b.a)
+    if (b.a === center) ids.push(b.b)
+    else if (b.b === center) ids.push(b.a)
   }
   return [...new Set(ids)]
 }
 
+/** Collect all atoms in the connected branch rooted at `start` without crossing `blocked`. */
+function collectSubtree(
+  bonds: BuilderBond[],
+  start: number,
+  blocked: number,
+): number[] {
+  const visited = new Set<number>([blocked, start])
+  const queue = [start]
+  const out: number[] = [start]
+  while (queue.length) {
+    const cur = queue.shift()!
+    for (const b of bonds) {
+      const nb = b.a === cur ? b.b : b.b === cur ? b.a : -1
+      if (nb >= 0 && !visited.has(nb)) {
+        visited.add(nb)
+        queue.push(nb)
+        out.push(nb)
+      }
+    }
+  }
+  return out
+}
+
 export function suggestVsepr(builder: BuilderState): VseprSuggestion | null {
   if (!builder.atoms.length) return null
-  const ligands = ligandsOfCentral(builder.bonds)
-  const lonePairs = builder.atoms[0].lonePairs
+  const c = builder.centralAtom
+  const centerAtom = builder.atoms[c]
+  if (!centerAtom) return null
+  const ligands = ligandsOfCentral(builder.bonds, c)
+  const lonePairs = centerAtom.lonePairs
   const bondedAtoms = ligands.length
   const stericNumber = bondedAtoms + lonePairs
   if (stericNumber === 0) return null
@@ -342,7 +368,8 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   const suggestion = suggestVsepr(builder)
   if (!suggestion?.canSnap) return builder
 
-  const ligands = ligandsOfCentral(builder.bonds)
+  const c = builder.centralAtom
+  const ligands = ligandsOfCentral(builder.bonds, c)
   const slots = electronDomainSlots(
     suggestion.stericNumber,
     suggestion.bondedAtoms,
@@ -351,7 +378,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   if (!slots || slots.ligandDirs.length < ligands.length) return builder
 
   const centerPos: Vec3 = [0, 0, 0]
-  const centralEl = builder.atoms[0].element
+  const centralEl = builder.atoms[c].element
   const oldPos = builder.atoms.map((a) => [...a.position] as Vec3)
   const { ligandDirs, lonePairDirs } = slots
 
@@ -360,7 +387,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   let bestRot = { axis: [1, 0, 0] as Vec3, angle: 0 }
   if (ligands.length >= 1) {
     let bestCost = Number.POSITIVE_INFINITY
-    const firstDelta = sub(oldPos[ligands[0]], oldPos[0])
+    const firstDelta = sub(oldPos[ligands[0]], oldPos[c])
     if (Math.hypot(firstDelta[0], firstDelta[1], firstDelta[2]) > 1e-6) {
       const u0 = normalize(firstDelta)
       for (let slot = 0; slot < ligandDirs.length; slot++) {
@@ -368,7 +395,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
         const rotated = ligandDirs.map((d) => rotateVector(d, rot.axis, rot.angle))
         let cost = 0
         for (const ligand of ligands) {
-          const delta = sub(oldPos[ligand], oldPos[0])
+          const delta = sub(oldPos[ligand], oldPos[c])
           if (Math.hypot(delta[0], delta[1], delta[2]) < 1e-6) {
             cost += 1
             continue
@@ -397,7 +424,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   const slotForLigand = new Map<number, number>()
   const usedSlots = new Set<number>()
   for (const ligand of ligands) {
-    const delta = sub(oldPos[ligand], oldPos[0])
+    const delta = sub(oldPos[ligand], oldPos[c])
     const uL =
       Math.hypot(delta[0], delta[1], delta[2]) < 1e-6
         ? orientedLigandDirs.find((_, s) => !usedSlots.has(s)) ?? [1, 0, 0]
@@ -418,8 +445,27 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
     }
   }
 
+  const nextPositions = builder.atoms.map((a) => [...a.position] as Vec3)
+  nextPositions[c] = centerPos
+
+  // Move each ligand to its ideal VSEPR slot and rigidly translate its attached subtree
+  for (const ligand of ligands) {
+    const slot = slotForLigand.get(ligand)
+    if (slot === undefined) continue
+    const len = defaultBondLength(
+      centralEl,
+      builder.atoms[ligand].element,
+      bondOrderBetween(builder.bonds, c, ligand),
+    )
+    const targetPos = add(centerPos, scale(orientedLigandDirs[slot], len))
+    const shift = sub(targetPos, oldPos[ligand])
+    for (const member of collectSubtree(builder.bonds, ligand, c)) {
+      nextPositions[member] = add(oldPos[member], shift)
+    }
+  }
+
   const atoms = builder.atoms.map((atom, i) => {
-    if (i === 0) {
+    if (i === c) {
       return {
         ...atom,
         position: centerPos,
@@ -428,16 +474,9 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
           : undefined,
       }
     }
-    const slot = slotForLigand.get(i)
-    if (slot === undefined) return { ...atom, position: [...atom.position] as Vec3 }
-    const len = defaultBondLength(
-      centralEl,
-      atom.element,
-      bondOrderBetween(builder.bonds, 0, i),
-    )
     return {
       ...atom,
-      position: add(centerPos, scale(orientedLigandDirs[slot], len)),
+      position: nextPositions[i],
     }
   })
 

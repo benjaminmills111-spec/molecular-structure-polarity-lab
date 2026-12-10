@@ -2,7 +2,11 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js'
 import { ELEMENTS } from '../data/elements'
-import type { ResolvedMolecule } from '../model/geometry'
+import {
+  formatAngleList,
+  measuredAngles,
+  type ResolvedMolecule,
+} from '../model/geometry'
 import { midpoint } from '../model/geometry'
 import {
   atomChargeColors,
@@ -103,8 +107,13 @@ export class MoleculeScene {
   onAtomDrag: ((index: number, position: Vec3) => void) | null = null
   /** Fired when an atom drag ends (refresh inspector). */
   onAtomDragEnd: (() => void) | null = null
-  /** Fired while dragging Molecule A or B in Dipole Visualizer mode. */
-  onInducedRotate: ((side: 'A' | 'B', dx: number, dy: number, roll: boolean) => void) | null = null
+  /**
+   * Fired while dragging Molecule A or B in Dipole Visualizer mode.
+   * Each rotation is a world-space (camera-aligned) axis and angle in radians.
+   */
+  onInducedRotate:
+    | ((side: 'A' | 'B', rotations: { axis: Vec3; angle: number }[]) => void)
+    | null = null
   /** When true, empty clicks place / tools run; orbit still works on drag. */
   builderActive = false
   /** When true, dragging Molecule A or B rotates that molecule directly in 3D. */
@@ -248,6 +257,10 @@ export class MoleculeScene {
   private draggingAtom: number | null = null
   private draggingInduced: 'A' | 'B' | null = null
   private lastDragClient = { x: 0, y: 0 }
+  /** Atom and bond meshes of Molecule A / B that start a 3D drag (Dipole Visualizer only). */
+  private readonly inducedHitMeshes: THREE.Mesh[] = []
+  /** Bond cylinder meshes clickable in Molecule Builder to cycle bond order. */
+  private readonly bondMeshes: THREE.Mesh[] = []
   private readonly workPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
   private readonly planeHit = new THREE.Vector3()
 
@@ -295,18 +308,42 @@ export class MoleculeScene {
       this.draggingAtom = this.pointerDownHit.index
       this.controls.enabled = false
       this.renderer.domElement.setPointerCapture(event.pointerId)
-    } else if (
-      this.inducedActive &&
-      this.pointerDownHit &&
-      this.onInducedRotate
-    ) {
-      // Start direct 3D rotation of Molecule A or B; orbit disabled until pointer up
-      this.draggingInduced = this.pointerDownHit.side
-      this.lastDragClient = { x: event.clientX, y: event.clientY }
-      this.controls.enabled = false
-      this.renderer.domElement.setPointerCapture(event.pointerId)
-      this.renderer.domElement.style.cursor = 'grabbing'
+    } else if (this.inducedActive && this.onInducedRotate) {
+      const side = this.hitInducedMolecule(event)
+      if (side) {
+        // Start direct 3D rotation of Molecule A or B; orbit disabled until pointer up
+        this.draggingInduced = side
+        this.lastDragClient = { x: event.clientX, y: event.clientY }
+        this.controls.enabled = false
+        this.renderer.domElement.setPointerCapture(event.pointerId)
+        this.renderer.domElement.style.cursor = 'grabbing'
+      }
     }
+  }
+
+  /** Which induced molecule (A or B) is under the pointer, using its grab volume. */
+  private hitInducedMolecule(event: PointerEvent): 'A' | 'B' | null {
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
+    this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
+    this.raycaster.setFromCamera(this.pointer, this.camera)
+    const hits = this.raycaster.intersectObjects(this.inducedHitMeshes, false)
+    if (!hits.length) return null
+    const side = hits[0].object.userData.inducedSide
+    return side === 'A' || side === 'B' ? side : null
+  }
+
+  /** Which bond index is under the pointer in Molecule Builder. */
+  private hitBond(event: PointerEvent): number | null {
+    if (!this.bondMeshes.length) return null
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
+    this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
+    this.raycaster.setFromCamera(this.pointer, this.camera)
+    const hits = this.raycaster.intersectObjects(this.bondMeshes, false)
+    if (!hits.length) return null
+    const idx = hits[0].object.userData.bondIndex
+    return typeof idx === 'number' ? idx : null
   }
 
   private onPointerMove = (event: PointerEvent) => {
@@ -314,9 +351,25 @@ export class MoleculeScene {
       const dx = event.clientX - this.lastDragClient.x
       const dy = event.clientY - this.lastDragClient.y
       this.lastDragClient = { x: event.clientX, y: event.clientY }
-      if (dx !== 0 || dy !== 0) {
-        this.onInducedRotate(this.draggingInduced, dx, dy, event.shiftKey)
-      }
+      if (dx === 0 && dy === 0) return
+
+      // Trackball-style rotation about the camera's own axes, so the molecule
+      // follows the cursor no matter how the view is orbited.
+      const k = (0.5 * Math.PI) / 180
+      this.camera.updateMatrixWorld()
+      const m = this.camera.matrixWorld
+      const right = new THREE.Vector3().setFromMatrixColumn(m, 0).normalize()
+      const up = new THREE.Vector3().setFromMatrixColumn(m, 1).normalize()
+      const toViewer = new THREE.Vector3().setFromMatrixColumn(m, 2).normalize()
+      const v3 = (v: THREE.Vector3): Vec3 => [v.x, v.y, v.z]
+
+      const rotations = event.shiftKey
+        ? [{ axis: v3(toViewer), angle: -dx * k }]
+        : [
+            { axis: v3(up), angle: dx * k },
+            { axis: v3(right), angle: dy * k },
+          ]
+      this.onInducedRotate(this.draggingInduced, rotations)
       return
     }
     if (this.draggingAtom !== null && this.onAtomDrag) {
@@ -326,7 +379,10 @@ export class MoleculeScene {
       return
     }
     if (this.inducedActive) {
-      this.renderer.domElement.style.cursor = this.hitAtom(event) ? 'grab' : ''
+      this.renderer.domElement.style.cursor = this.hitInducedMolecule(event) ? 'grab' : ''
+    } else if (this.builderActive) {
+      this.renderer.domElement.style.cursor =
+        this.hitAtom(event) || this.hitBond(event) !== null ? 'pointer' : ''
     } else if (this.renderer.domElement.style.cursor) {
       this.renderer.domElement.style.cursor = ''
     }
@@ -344,7 +400,8 @@ export class MoleculeScene {
       }
       this.draggingAtom = null
       this.draggingInduced = null
-      this.renderer.domElement.style.cursor = this.inducedActive && this.hitAtom(event) ? 'grab' : ''
+      this.renderer.domElement.style.cursor =
+        this.inducedActive && this.hitInducedMolecule(event) ? 'grab' : ''
     }
 
     const dx = event.clientX - this.pointerDownClient.x
@@ -358,6 +415,14 @@ export class MoleculeScene {
     if (this.pointerDownHit) {
       this.onAtomClick?.(this.pointerDownHit.side, this.pointerDownHit.index)
       return
+    }
+
+    if (this.builderActive && this.onBondClick) {
+      const bondIdx = this.hitBond(event)
+      if (bondIdx !== null) {
+        this.onBondClick(bondIdx)
+        return
+      }
     }
 
     if (this.builderActive && this.onEmptyClick) {
@@ -413,16 +478,54 @@ export class MoleculeScene {
       .querySelectorAll('.atom-label, .measure-label')
       .forEach((el) => el.remove())
     this.atomMeshes.length = 0
+    this.inducedHitMeshes.length = 0
+    this.bondMeshes.length = 0
   }
 
   update(
     state: LabState,
     molecules: SceneMolecule[],
-    _interaction?: InteractionResult | null,
+    interaction?: InteractionResult | null,
   ) {
     this.clearRoot()
     for (const mol of molecules) {
       this.drawMolecule(mol, state)
+    }
+
+    if (interaction?.hydrogenBonds.length) {
+      for (const hb of interaction.hydrogenBonds) {
+        const p1 = new THREE.Vector3(
+          hb.hPos[0] * SCALE,
+          hb.hPos[1] * SCALE,
+          hb.hPos[2] * SCALE,
+        )
+        const p2 = new THREE.Vector3(
+          hb.acceptorPos[0] * SCALE,
+          hb.acceptorPos[1] * SCALE,
+          hb.acceptorPos[2] * SCALE,
+        )
+        const geo = new THREE.BufferGeometry().setFromPoints([p1, p2])
+        const mat = new THREE.LineDashedMaterial({
+          color: 0x38f2d6,
+          dashSize: 0.14,
+          gapSize: 0.1,
+          transparent: true,
+          opacity: 0.85,
+          depthTest: false,
+        })
+        const line = new THREE.Line(geo, mat)
+        line.computeLineDistances()
+        line.renderOrder = 30
+        this.root.add(line)
+
+        const el = document.createElement('div')
+        el.className = 'measure-label hbond'
+        el.textContent = 'H-bond'
+        const obj = new CSS2DObject(el)
+        obj.position.copy(p1).lerp(p2, 0.5)
+        obj.position.y += 0.18
+        this.root.add(obj)
+      }
     }
 
     if (this.builderActive) {
@@ -435,7 +538,10 @@ export class MoleculeScene {
       this.controls.enablePan = true
     }
 
-    this.frameScene(molecules, state.representation)
+    this.frameScene(
+      molecules,
+      state.mode === 'builder' ? 'ballStick' : state.representation,
+    )
   }
 
   private worldVec(local: Vec3, placement: WorldPlacement): THREE.Vector3 {
@@ -452,7 +558,8 @@ export class MoleculeScene {
   private drawMolecule(mol: SceneMolecule, state: LabState) {
     const { resolved, placement, charges, cloudShift, polarity, showMeasures, selectable, side } =
       mol
-    const { representation, overlays, selectedAtom, selectedSide } = state
+    const { overlays, selectedAtom, selectedSide } = state
+    const representation = state.mode === 'builder' ? 'ballStick' : state.representation
     const chargeColors = atomChargeColors(resolved, charges)
     const clouds = cloudRadii(resolved, charges)
 
@@ -489,6 +596,10 @@ export class MoleculeScene {
       mesh.renderOrder = 10
       this.root.add(mesh)
       if (selectable) this.atomMeshes.push(mesh)
+      if (this.inducedActive && side) {
+        mesh.userData.inducedSide = side
+        this.inducedHitMeshes.push(mesh)
+      }
 
       if (selected) {
         const halo = new THREE.Mesh(
@@ -517,7 +628,7 @@ export class MoleculeScene {
 
     if (representation !== 'spaceFill') {
       for (const bond of resolved.bonds) {
-        this.addBond(
+        const bondMeshes = this.addBond(
           this.worldVec(resolved.atoms[bond.a].position, placement),
           this.worldVec(resolved.atoms[bond.b].position, placement),
           bond.order,
@@ -527,6 +638,18 @@ export class MoleculeScene {
           atomColorByIndex[bond.a] ?? 0x7c8a96,
           atomColorByIndex[bond.b] ?? 0x7c8a96,
         )
+        if (this.inducedActive && side) {
+          for (const m of bondMeshes) {
+            m.userData.inducedSide = side
+            this.inducedHitMeshes.push(m)
+          }
+        }
+        if (this.builderActive && selectable) {
+          for (const m of bondMeshes) {
+            m.userData.bondIndex = bond.index
+            this.bondMeshes.push(m)
+          }
+        }
 
         if (showMeasures && overlays.bondLengths) {
           const mid = midpoint(
@@ -546,13 +669,22 @@ export class MoleculeScene {
 
     if (showMeasures && overlays.bondAngles && resolved.def.atoms.length > 2) {
       const c = resolved.def.centralAtom
-      const el = document.createElement('div')
-      el.className = 'measure-label angle'
-      el.textContent = `${resolved.def.angleLabel}: ${resolved.def.bondAngles.map((x) => `${x}°`).join(' / ')}`
-      const obj = new CSS2DObject(el)
-      const cp = this.worldVec(resolved.atoms[c].position, placement)
-      obj.position.set(cp.x, cp.y + 1.1, cp.z)
-      this.root.add(obj)
+      const angleList = resolved.def.bondAngles.length
+        ? resolved.def.bondAngles
+        : measuredAngles(resolved)
+      if (angleList.length) {
+        const el = document.createElement('div')
+        el.className = 'measure-label angle'
+        const prefix =
+          resolved.def.angleLabel && resolved.def.angleLabel !== '—'
+            ? resolved.def.angleLabel
+            : 'Angles'
+        el.textContent = `${prefix}: ${formatAngleList(angleList)}`
+        const obj = new CSS2DObject(el)
+        const cp = this.worldVec(resolved.atoms[c].position, placement)
+        obj.position.set(cp.x, cp.y + 1.1, cp.z)
+        this.root.add(obj)
+      }
     }
 
     if (overlays.lonePairs) {
@@ -574,10 +706,16 @@ export class MoleculeScene {
     }
 
     if (overlays.netDipole && polarity.netMagnitude > 0.2) {
-      const centerLocal =
-        resolved.atoms[resolved.def.centralAtom]?.position ?? ([0, 0, 0] as Vec3)
+      const isNonpolarDiatomic =
+        resolved.atoms.length === 2 &&
+        resolved.atoms[0].element === resolved.atoms[1].element
+      const centerLocal = isNonpolarDiatomic
+        ? midpoint(resolved.atoms[0].position, resolved.atoms[1].position)
+        : (resolved.atoms[resolved.def.centralAtom]?.position ?? ([0, 0, 0] as Vec3))
       const origin = this.worldVec(centerLocal, placement)
-      const dirWorld = this.worldDir(polarity.netDipole, placement)
+      // Net dipole is already expressed in the scene frame and does not follow
+      // the molecule's turn/flip (see inducePolarity), so draw it unrotated.
+      const dirWorld = new THREE.Vector3(...polarity.netDipole)
       const dirUnit = dirWorld.clone().normalize()
 
       // Measure how far the molecule extends along +dirUnit so the arrow always
@@ -831,7 +969,8 @@ export class MoleculeScene {
     selected: boolean,
     colorA = 0x7c8a96,
     colorB = 0x7c8a96,
-  ) {
+  ): THREE.Mesh[] {
+    const meshes: THREE.Mesh[] = []
     const dir = new THREE.Vector3().subVectors(b, a)
     const len = dir.length()
     const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5)
@@ -879,6 +1018,7 @@ export class MoleculeScene {
       meshA.quaternion.copy(quat)
       meshA.renderOrder = 10
       this.root.add(meshA)
+      meshes.push(meshA)
 
       const geoB = new THREE.CylinderGeometry(radius, radius, halfLen, 18)
       const meshB = new THREE.Mesh(geoB, matB)
@@ -889,7 +1029,9 @@ export class MoleculeScene {
       meshB.quaternion.copy(quat)
       meshB.renderOrder = 10
       this.root.add(meshB)
+      meshes.push(meshB)
     }
+    return meshes
   }
 
   private addLonePairs(
