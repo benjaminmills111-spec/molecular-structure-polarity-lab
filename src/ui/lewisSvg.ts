@@ -98,15 +98,34 @@ function escapeXml(s: string): string {
 /**
  * Renders a crisp, dark-HUD 2D Lewis structure SVG for any ResolvedMolecule.
  */
-export function renderLewisSvg(resolved: ResolvedMolecule): string {
+export function renderLewisSvg(
+  resolved: ResolvedMolecule,
+  selectedAtomIndex: number | null = null,
+): string {
   const { atoms, bonds, def } = resolved
   if (atoms.length === 0) {
     return `<div class="lewis-empty">Add a central atom to see its Lewis structure.</div>`
   }
 
   const pos = new Map<number, Pt>()
-  const centerIdx =
-    atoms.some((a) => a.index === def.centralAtom) ? def.centralAtom : atoms[0].index
+  let svgW = W
+  let svgH = H
+  // Pick a canonical, graph-intrinsic root (highest degree, non-H, lowest index)
+  // so selecting a different active central atom never flips the 2D Lewis layout.
+  const degree = new Map<number, number>()
+  for (const a of atoms) degree.set(a.index, 0)
+  for (const b of bonds) {
+    degree.set(b.a, (degree.get(b.a) ?? 0) + 1)
+    degree.set(b.b, (degree.get(b.b) ?? 0) + 1)
+  }
+  const centerIdx = [...atoms].sort((a, b) => {
+    const degDiff = (degree.get(b.index) ?? 0) - (degree.get(a.index) ?? 0)
+    if (degDiff !== 0) return degDiff
+    const aH = a.element === 'H' ? 1 : 0
+    const bH = b.element === 'H' ? 1 : 0
+    if (aH !== bH) return aH - bH
+    return a.index - b.index
+  })[0].index
 
   if (atoms.length === 1) {
     pos.set(atoms[0].index, { x: CX, y: CY })
@@ -140,7 +159,7 @@ export function renderLewisSvg(resolved: ResolvedMolecule): string {
       const parentAngle = new Map<number, number>()
       const queue = [centerIdx]
       const visited = new Set<number>([centerIdx])
-      const step = 46
+      const step = 54
 
       while (queue.length) {
         const cur = queue.shift()!
@@ -149,16 +168,45 @@ export function renderLewisSvg(resolved: ResolvedMolecule): string {
         if (!children.length) continue
 
         let childAngles: number[]
+        const degOf = (idx: number) => (adj.get(idx) ?? []).length
         if (cur === centerIdx) {
           const ca = atoms.find((a) => a.index === cur)
-          childAngles = ligandAngles(children.length, ca?.lonePairs ?? 0)
+          // Place branching/heavy neighbors along the horizontal axis first so chains extend cleanly left/right
+          if (children.length <= 4) {
+            const ordered = [...children].sort((a, b) => degOf(b) - degOf(a))
+            children.splice(0, children.length, ...ordered)
+            const axes =
+              children.length === 2 && (ca?.lonePairs ?? 0) > 0
+                ? [deg(0), deg(180)]
+                : [deg(0), deg(180), deg(-90), deg(90)]
+            childAngles = children.map((_, i) => axes[i])
+          } else {
+            childAngles = ligandAngles(children.length, ca?.lonePairs ?? 0)
+          }
         } else {
           const back = parentAngle.get(cur) ?? Math.PI
           const forward = back + Math.PI
           if (children.length === 1) {
             childAngles = [forward]
+          } else if (children.length === 2) {
+            // Put a branching neighbor straight forward and a terminal neighbor perpendicular
+            const hasBranch = children.some((c) => degOf(c) > 1)
+            if (hasBranch) {
+              const ordered = [...children].sort((a, b) => degOf(b) - degOf(a))
+              children.splice(0, children.length, ...ordered)
+              childAngles = [forward, forward - deg(90)]
+            } else {
+              childAngles = [forward - deg(60), forward + deg(60)]
+            }
+          } else if (children.length === 3) {
+            // Classic orthogonal Lewis T-cross: put branching neighbor straight forward, terminals at ±90°
+            const sorted = [...children].sort((a, b) => degOf(b) - degOf(a))
+            // [terminal, branch (middle -> forward), terminal]
+            const arranged = [sorted[1], sorted[0], sorted[2]]
+            children.splice(0, children.length, ...arranged)
+            childAngles = [forward - deg(90), forward, forward + deg(90)]
           } else {
-            const spread = Math.min(deg(210), deg(75) * (children.length - 1))
+            const spread = deg(200)
             childAngles = children.map(
               (_, i) =>
                 forward - spread / 2 + (spread * i) / (children.length - 1),
@@ -178,7 +226,7 @@ export function renderLewisSvg(resolved: ResolvedMolecule): string {
         })
       }
 
-      // Fit bounding box cleanly into viewBox with padding
+      // Keep full legible scale and expand the canvas when larger than default viewBox
       let minX = Infinity
       let maxX = -Infinity
       let minY = Infinity
@@ -189,15 +237,17 @@ export function renderLewisSvg(resolved: ResolvedMolecule): string {
         minY = Math.min(minY, p.y)
         maxY = Math.max(maxY, p.y)
       }
+      const pad = 34
       const spanX = Math.max(1, maxX - minX)
       const spanY = Math.max(1, maxY - minY)
-      const scale = Math.min(1, (W - 56) / spanX, (H - 56) / spanY)
+      svgW = Math.max(W, Math.ceil(spanX + pad * 2))
+      svgH = Math.max(H, Math.ceil(spanY + pad * 2))
       const midX = (minX + maxX) / 2
       const midY = (minY + maxY) / 2
       for (const [idx, p] of pos.entries()) {
         pos.set(idx, {
-          x: CX + (p.x - midX) * scale,
-          y: CY + (p.y - midY) * scale,
+          x: svgW / 2 + (p.x - midX),
+          y: svgH / 2 + (p.y - midY),
         })
       }
     }
@@ -267,14 +317,21 @@ export function renderLewisSvg(resolved: ResolvedMolecule): string {
   for (const atom of atoms) {
     const p = pos.get(atom.index)
     if (!p) continue
+    const isSel = selectedAtomIndex !== null && atom.index === selectedAtomIndex
+    if (isSel) {
+      atomLabels.push(
+        `<circle class="lewis-atom-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="14.5" />`,
+      )
+    }
     atomLabels.push(
-      `<circle class="lewis-atom-bg" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="12.5" />`,
-      `<text class="lewis-atom" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${escapeXml(atom.element)}</text>`,
+      `<circle class="lewis-atom-bg${isSel ? ' is-selected' : ''}" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="12.5" />`,
+      `<text class="lewis-atom${isSel ? ' is-selected' : ''}" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${escapeXml(atom.element)}</text>`,
     )
   }
 
+  const isScrollable = svgW > W || svgH > H
   return `
-    <svg class="lewis-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="2D Lewis structure of ${escapeXml(def.formula)}">
+    <svg class="lewis-svg${isScrollable ? ' is-scrollable' : ''}"${isScrollable ? ` width="${svgW}" height="${svgH}" style="width:${svgW}px;height:${svgH}px"` : ''} viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="2D Lewis structure of ${escapeXml(def.formula)}">
       <g class="lewis-bonds">${bondLines.join('')}</g>
       <g class="lewis-dots">${lpDots.join('')}</g>
       <g class="lewis-atoms">${atomLabels.join('')}</g>

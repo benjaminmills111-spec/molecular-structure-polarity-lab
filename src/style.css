@@ -1836,16 +1836,38 @@ select {
   border-radius: 8px;
   padding: 6px;
   display: flex;
-  align-items: center;
-  justify-content: center;
   min-height: 150px;
+  max-height: 205px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+.lewis-card::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.lewis-card::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
 }
 
 .lewis-svg {
+  display: block;
+  margin: auto;
+}
+
+.lewis-svg:not(.is-scrollable) {
   width: 100%;
   height: auto;
   max-height: 170px;
-  display: block;
+}
+
+.lewis-svg.is-scrollable {
+  flex: none;
+  max-width: none;
+  max-height: none;
 }
 
 .lewis-bond {
@@ -1858,8 +1880,18 @@ select {
   fill: #ffd166;
 }
 
+.lewis-atom-ring {
+  fill: rgba(56, 242, 214, 0.14);
+  stroke: var(--accent);
+  stroke-width: 1.75;
+}
+
 .lewis-atom-bg {
   fill: #0d1920;
+}
+
+.lewis-atom-bg.is-selected {
+  fill: rgba(56, 242, 214, 0.16);
 }
 
 .lewis-atom {
@@ -1867,6 +1899,10 @@ select {
   font-family: var(--mono);
   font-size: 14px;
   font-weight: 800;
+}
+
+.lewis-atom.is-selected {
+  fill: var(--accent);
 }
 
 .lewis-empty {
@@ -1965,6 +2001,58 @@ select {
 
 .pt-dropdown-body {
   margin-top: 8px;
+}
+
+.tool-btn.danger-btn {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fca5a5;
+}
+
+.tool-btn.danger-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(248, 113, 113, 0.72);
+  color: #fecaca;
+}
+
+.tool-btn.danger-btn:disabled {
+  background: rgba(239, 68, 68, 0.06);
+  border-color: rgba(248, 113, 113, 0.18);
+  color: rgba(252, 165, 165, 0.4);
+}
+
+.builder-add-row {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.builder-add-row.has-bonds {
+  grid-template-columns: 1fr auto;
+}
+
+.builder-add-row .primary-btn {
+  margin-top: 0;
+  padding: 7px 10px;
+}
+
+.builder-bond-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 30px);
+  gap: 3px;
+}
+
+.builder-bond-strip .tool-btn {
+  padding: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.lab.builder-mode .control-block {
+  gap: 7px;
+  padding: 11px 12px;
 }
 
 .pt-dropdown-body[hidden] {

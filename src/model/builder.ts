@@ -1,4 +1,4 @@
-import { defaultBondLength } from '../data/elements'
+import { ELEMENTS, defaultBondLength } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
 import {
   distance,
@@ -12,12 +12,14 @@ export type BuilderTool = 'substituent' | 'move' | 'delete'
 export type BuilderPaletteTarget = 'central' | 'substituent'
 
 export const MAX_STERIC_NUMBER = 6
-export const MAX_CENTRAL_LONE_PAIRS = 3
+export const MAX_CENTRAL_LONE_PAIRS = 4
 
 export interface BuilderAtom {
   element: string
   position: Vec3
   lonePairs: number
+  /** True when the user explicitly edited lone pairs with the stepper */
+  manualLonePairs?: boolean
   /** Optional unit vectors from VSEPR snap for exact lone-pair lobe placement */
   lonePairDirs?: Vec3[]
 }
@@ -197,13 +199,135 @@ function clearSnappedLonePairs(
   )
 }
 
+/** Sum of bond orders touching atom `index`. */
+function atomBondOrderSum(builder: BuilderState, index: number): number {
+  let sum = 0
+  for (const b of builder.bonds) {
+    if (b.a === index || b.b === index) sum += b.order
+  }
+  return sum
+}
+
+/** Number of bonded neighbors touching atom `index`. */
+function atomBondCount(builder: BuilderState, index: number): number {
+  let count = 0
+  for (const b of builder.bonds) {
+    if (b.a === index || b.b === index) count++
+  }
+  return count
+}
+
+/** Maximum valence electron pairs (bondOrderSum + lonePairs) allowed for an element. */
+export function maxElectronPairs(element: string): number {
+  const info = ELEMENTS[element]
+  if (!info) return MAX_STERIC_NUMBER
+  if (info.period === 1) return 1
+  if (info.period === 2) return 4
+  return MAX_STERIC_NUMBER
+}
+
+/** Maximum lone pairs allowed on atom `index` given its element and current bonds. */
+export function maxLonePairsForAtom(
+  builder: BuilderState,
+  index: number,
+): number {
+  const atom = builder.atoms[index]
+  if (!atom) return 0
+  const byOctet = Math.max(
+    0,
+    maxElectronPairs(atom.element) - atomBondOrderSum(builder, index),
+  )
+  const bySteric =
+    index === builder.centralAtom
+      ? Math.max(0, MAX_STERIC_NUMBER - atomBondCount(builder, index))
+      : MAX_CENTRAL_LONE_PAIRS
+  return Math.min(MAX_CENTRAL_LONE_PAIRS, byOctet, bySteric)
+}
+
+/** Whether a bond of `order` to a new `element` substituent is allowed on the active center. */
+export function canAddBondToCenter(
+  builder: BuilderState,
+  element: string,
+  order: 1 | 2 | 3,
+): boolean {
+  if (!builder.atoms.length) return true
+  const c = builder.centralAtom
+  const central = builder.atoms[c]
+  if (!central) return false
+  if (order > maxElectronPairs(element)) return false
+  if (centralBondCount(builder) >= MAX_STERIC_NUMBER) return false
+  return atomBondOrderSum(builder, c) + order <= maxElectronPairs(central.element)
+}
+
+/** Full-octet default lone pairs for atom `index`: 4 minus bond order sum for octet atoms. */
+export function defaultLonePairsForAtom(
+  builder: BuilderState,
+  index: number,
+): number {
+  const atom = builder.atoms[index]
+  if (!atom) return 0
+  const info = ELEMENTS[atom.element]
+  if (!info) return 0
+  if (atom.element === 'H' || atom.element === 'He') return 0
+  if (info.group < 14 || info.group > 18) return 0
+
+  const bondSum = atomBondOrderSum(builder, index)
+  const raw = Math.max(0, 4 - bondSum)
+  const maxLp = maxLonePairsForAtom(builder, index)
+  return Math.max(0, Math.min(maxLp, raw))
+}
+
+/** Recompute lone pairs for auto atoms and clamp manual atoms so bonds replace lone pairs. */
+export function syncAutoLonePairs(builder: BuilderState): BuilderState {
+  if (!builder.atoms.length) return builder
+  let changed = false
+  const atoms = builder.atoms.map((a, i) => {
+    const nextLp = a.manualLonePairs
+      ? Math.min(a.lonePairs, maxLonePairsForAtom(builder, i))
+      : defaultLonePairsForAtom(builder, i)
+    if (nextLp === a.lonePairs) return a
+    changed = true
+    return { ...a, lonePairs: nextLp, lonePairDirs: undefined }
+  })
+  return changed ? { ...builder, atoms } : builder
+}
+
+/** Standard neutral covalent bonding capacity for Fill-H saturation. */
+export function neededHydrogens(builder: BuilderState, atomIndex: number): number {
+  const atom = builder.atoms[atomIndex]
+  if (!atom) return 0
+  const info = ELEMENTS[atom.element]
+  if (!info) return 0
+  let targetBonds = 0
+  if (atom.element === 'B' || atom.element === 'Al') {
+    targetBonds = 3
+  } else if (info.group >= 14 && info.group <= 17) {
+    targetBonds = 18 - info.group
+  } else {
+    return 0
+  }
+  const needed = Math.max(0, targetBonds - atomBondOrderSum(builder, atomIndex))
+  const currentBonds = atomBondCount(builder, atomIndex)
+  const remainingSlots = Math.max(0, MAX_STERIC_NUMBER - currentBonds)
+  return Math.min(needed, remainingSlots)
+}
+
+/** Total hydrogens that Fill H would attach across all current atoms. */
+export function totalNeededHydrogens(builder: BuilderState): number {
+  let total = 0
+  for (let i = 0; i < builder.atoms.length; i++) {
+    total += neededHydrogens(builder, i)
+  }
+  return total
+}
+
 /** Set or replace the active central atom's element (at the origin). */
 export function setCentralAtom(
   builder: BuilderState,
   element: string,
 ): BuilderState {
   if (!builder.atoms.length) {
-    return {
+    return syncAutoLonePairs({
       ...builder,
       atoms: [{ element, position: [0, 0, 0], lonePairs: 0 }],
       bonds: [],
@@ -211,17 +335,19 @@ export function setCentralAtom(
       paletteElement: 'H',
       paletteTarget: 'substituent',
       tool: 'substituent',
-    }
+    })
   }
   const c = builder.centralAtom
   const atoms = builder.atoms.map((a, i) =>
-    i === c ? { ...a, element, lonePairDirs: undefined } : a,
+    i === c
+      ? { ...a, element, manualLonePairs: false, lonePairDirs: undefined }
+      : a,
   )
-  return {
+  return syncAutoLonePairs({
     ...builder,
     atoms,
     paletteTarget: 'substituent',
-  }
+  })
 }
 
 /**
@@ -251,13 +377,14 @@ export function setActiveCenter(
   }
 }
 
-/** Pick an uncrowded initial position around the active central atom for a new substituent. */
+/** Pick an uncrowded initial position around `parentIndex` for a new substituent. */
 function defaultSubstituentPos(
   builder: BuilderState,
   element: string,
   order: 1 | 2 | 3,
+  parentIndex = builder.centralAtom,
 ): Vec3 {
-  const c = builder.centralAtom
+  const c = parentIndex
   const central = builder.atoms[c]
   const len = defaultBondLength(central.element, element, order)
   const existing = builder.bonds
@@ -272,7 +399,7 @@ function defaultSubstituentPos(
       return [dx / n, dy / n, dz / n] as Vec3
     })
 
-  // Candidate directions spread around the central atom so each added substituent is clearly visible.
+  // Candidate directions spread around the parent atom so each added substituent is clearly visible.
   const candidates: Vec3[] = [
     [1, 0, 0],
     [-0.6, 0.8, 0],
@@ -282,6 +409,10 @@ function defaultSubstituentPos(
     [0.5, 0.5, -0.707],
     [-0.5, 0.5, 0.707],
     [0.5, -0.5, 0.707],
+    [-0.5, -0.5, -0.707],
+    [0, 1, 0],
+    [0, -1, 0],
+    [-1, 0, 0],
   ]
 
   let best = candidates[0]
@@ -314,23 +445,22 @@ export function addSubstituent(
   position?: Vec3,
 ): BuilderState {
   if (!builder.atoms.length) return builder
-  if (builderStericCount(builder) >= MAX_STERIC_NUMBER) return builder
-
   const c = builder.centralAtom
   const central = builder.atoms[c]
   const order = builder.bondOrder
+  if (!canAddBondToCenter(builder, element, order)) return builder
   let pos: Vec3
   if (position) {
     const dx = position[0] - central.position[0]
     const dy = position[1] - central.position[1]
     const dz = position[2] - central.position[2]
     if (Math.hypot(dx, dy, dz) < 0.25) {
-      pos = defaultSubstituentPos(builder, element, order)
+      pos = defaultSubstituentPos(builder, element, order, c)
     } else {
       pos = [...position] as Vec3
     }
   } else {
-    pos = defaultSubstituentPos(builder, element, order)
+    pos = defaultSubstituentPos(builder, element, order, c)
   }
 
   const newIndex = builder.atoms.length
@@ -338,11 +468,44 @@ export function addSubstituent(
     [...builder.atoms, { element, position: pos, lonePairs: 0 }],
     c,
   )
-  return {
+  return syncAutoLonePairs({
     ...builder,
     atoms,
     bonds: [...builder.bonds, { a: c, b: newIndex, order }],
+  })
+}
+
+/** Saturate all open neutral valences across existing atoms with single-bonded hydrogens. */
+export function fillHydrogens(builder: BuilderState): BuilderState {
+  if (!builder.atoms.length) return builder
+  const initialCount = builder.atoms.length
+  let cur: BuilderState = {
+    ...builder,
+    atoms: builder.atoms.map((a) => ({
+      ...a,
+      position: [...a.position] as Vec3,
+      lonePairDirs: a.lonePairDirs?.map((d) => [...d] as Vec3),
+    })),
+    bonds: builder.bonds.map((b) => ({ ...b })),
   }
+  let addedAny = false
+  for (let i = 0; i < initialCount; i++) {
+    const count = neededHydrogens(cur, i)
+    for (let k = 0; k < count; k++) {
+      const pos = defaultSubstituentPos(cur, 'H', 1, i)
+      const newIndex = cur.atoms.length
+      cur = {
+        ...cur,
+        atoms: clearSnappedLonePairs(
+          [...cur.atoms, { element: 'H', position: pos, lonePairs: 0 }],
+          i,
+        ),
+        bonds: [...cur.bonds, { a: i, b: newIndex, order: 1 }],
+      }
+      addedAny = true
+    }
+  }
+  return addedAny ? syncAutoLonePairs(cur) : builder
 }
 
 /** Set lone pairs on an atom (active central atom clamped to VSEPR steric limit; others 0–3). */
@@ -352,17 +515,18 @@ export function setAtomLonePairs(
   count: number,
 ): BuilderState {
   if (atomIndex < 0 || atomIndex >= builder.atoms.length) return builder
-  const maxLp =
-    atomIndex === builder.centralAtom
-      ? Math.min(
-          MAX_CENTRAL_LONE_PAIRS,
-          Math.max(0, MAX_STERIC_NUMBER - centralBondCount(builder)),
-        )
-      : MAX_CENTRAL_LONE_PAIRS
+  const maxLp = maxLonePairsForAtom(builder, atomIndex)
   const next = Math.max(0, Math.min(maxLp, Math.round(count)))
-  if (builder.atoms[atomIndex].lonePairs === next) return builder
+  if (
+    builder.atoms[atomIndex].lonePairs === next &&
+    builder.atoms[atomIndex].manualLonePairs
+  ) {
+    return builder
+  }
   const atoms = builder.atoms.map((a, i) =>
-    i === atomIndex ? { ...a, lonePairs: next, lonePairDirs: undefined } : a,
+    i === atomIndex
+      ? { ...a, lonePairs: next, manualLonePairs: true, lonePairDirs: undefined }
+      : a,
   )
   return { ...builder, atoms }
 }
@@ -430,12 +594,12 @@ export function removeAtom(builder: BuilderState, index: number): BuilderState {
   }
 
   atoms = clearSnappedLonePairs(atoms, nextCenter)
-  return {
+  return syncAutoLonePairs({
     ...builder,
     atoms,
     bonds,
     centralAtom: nextCenter,
-  }
+  })
 }
 
 export function snapBondToTypical(
@@ -478,8 +642,20 @@ export function setBondOrder(
   bondIndex: number,
   order: 1 | 2 | 3,
 ): BuilderState {
+  const target = builder.bonds[bondIndex]
+  if (!target || target.order === order) return builder
+  const delta = order - target.order
+  if (delta > 0) {
+    for (const idx of [target.a, target.b]) {
+      const atom = builder.atoms[idx]
+      if (!atom) continue
+      if (atomBondOrderSum(builder, idx) + delta > maxElectronPairs(atom.element)) {
+        return builder
+      }
+    }
+  }
   const bonds = builder.bonds.map((b, i) =>
     i === bondIndex ? { ...b, order } : b,
   )
-  return { ...builder, bonds }
+  return syncAutoLonePairs({ ...builder, bonds })
 }

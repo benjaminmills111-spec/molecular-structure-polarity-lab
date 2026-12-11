@@ -6,7 +6,7 @@ import type { Vec3 } from './data/molecules'
 import {
   addSubstituent,
   createEmptyBuilder,
-  moveAtom,
+  fillHydrogens,
   removeAtom,
   resolveBuilder,
   setAtomLonePairs,
@@ -22,6 +22,7 @@ import {
   builderToStudyDef,
   cloneBuilder,
   snapToVsepr,
+  snapWholeMoleculeToVsepr,
 } from './model/builderSmart'
 import {
   computeInteraction,
@@ -319,10 +320,13 @@ function softRender() {
     legend.hidden = !show
     legend.style.display = show ? 'flex' : 'none'
   }
+  return pack
 }
 
-function patchInteractionInspector() {
-  const pack = buildScenePack()
+function patchInteractionInspector(
+  existingPack?: ReturnType<typeof buildScenePack>,
+) {
+  const pack = existingPack ?? buildScenePack()
   if (!pack.interaction) return
   const ix = pack.interaction
   const setText = (id: string, text: string) => {
@@ -349,63 +353,14 @@ function patchInteractionInspector() {
   if (tip) tip.textContent = ix.tip
 }
 
-let dragSnapshot: BuilderState | null = null
+let inducedRotateRaf: number | null = null
 
 function syncBuilderPointer() {
   const building = isBuilderMode(state.mode)
   scene.builderActive = building
   scene.inducedActive = isInducedMode(state.mode)
-  scene.onEmptyClick = building
-    ? (pos) => {
-        if (!state.builder.atoms.length) {
-          commitBuilder(setCentralAtom(state.builder, state.builder.paletteElement), {
-            selectedSide: 'A',
-            selectedAtom: 0,
-            selectedBond: null,
-          })
-          return
-        }
-        if (
-          state.builder.tool === 'substituent' &&
-          state.builder.paletteTarget === 'substituent'
-        ) {
-          const next = addSubstituent(
-            state.builder,
-            state.builder.paletteElement,
-            pos,
-          )
-          if (next !== state.builder) {
-            commitBuilder(next, {
-              selectedSide: 'A',
-              selectedAtom: next.atoms.length - 1,
-              selectedBond: null,
-            })
-          }
-          return
-        }
-        state = {
-          ...state,
-          selectedSide: null,
-          selectedAtom: null,
-          selectedBond: null,
-        }
-        render()
-      }
-    : null
-  scene.onAtomDrag =
-    building && state.builder.tool === 'move'
-      ? (index, pos) => {
-          if (index === 0) return
-          if (!dragSnapshot) dragSnapshot = cloneBuilder(state.builder)
-          state = {
-            ...state,
-            builder: moveAtom(state.builder, index, pos),
-            selectedSide: 'A',
-            selectedAtom: index,
-          }
-          softRender()
-        }
-      : null
+  scene.onEmptyClick = null
+  scene.onAtomDrag = null
   scene.onInducedRotate = isInducedMode(state.mode)
     ? (side, rotations) => {
         const apply = (o: MoleculeOrientation): MoleculeOrientation => {
@@ -420,34 +375,30 @@ function syncBuilderPointer() {
         } else {
           state = { ...state, orientationB: apply(state.orientationB) }
         }
-        softRender()
-        patchInteractionInspector()
+        if (inducedRotateRaf === null) {
+          inducedRotateRaf = requestAnimationFrame(() => {
+            inducedRotateRaf = null
+            const pack = softRender()
+            patchInteractionInspector(pack)
+          })
+        }
       }
     : null
   scene.onBondClick = building
     ? (bondIndex) => {
         const bond = state.builder.bonds[bondIndex]
         if (!bond) return
-        const nextOrder = ((bond.order % 3) + 1) as 1 | 2 | 3
-        commitBuilder(setBondOrder(state.builder, bondIndex, nextOrder))
-      }
-    : null
-  scene.onAtomDragEnd = building
-    ? () => {
-        if (dragSnapshot) {
-          state = {
-            ...state,
-            builderPast: [
-              ...state.builderPast.slice(-49),
-              dragSnapshot,
-            ],
-            builderFuture: [],
+        for (let step = 1; step <= 2; step++) {
+          const candidate = (((bond.order - 1 + step) % 3) + 1) as 1 | 2 | 3
+          const next = setBondOrder(state.builder, bondIndex, candidate)
+          if (next !== state.builder) {
+            commitBuilder(next)
+            return
           }
-          dragSnapshot = null
         }
-        render()
       }
     : null
+  scene.onAtomDragEnd = null
 }
 
 function setMode(mode: LabMode) {
@@ -574,15 +525,6 @@ const refreshUi = bindControls(app, {
     render()
   },
   onBuilderElement(element) {
-    if (!state.builder.atoms.length || state.builder.paletteTarget === 'central') {
-      const next = setCentralAtom(state.builder, element)
-      commitBuilder(next, {
-        selectedSide: 'A',
-        selectedAtom: next.centralAtom,
-        selectedBond: null,
-      })
-      return
-    }
     state = {
       ...state,
       builder: {
@@ -601,7 +543,15 @@ const refreshUi = bindControls(app, {
     })
   },
   onBuilderAddSubstituent() {
-    if (state.builder.paletteTarget !== 'substituent') return
+    if (!state.builder.atoms.length) {
+      const next = setCentralAtom(state.builder, state.builder.paletteElement)
+      commitBuilder(next, {
+        selectedSide: 'A',
+        selectedAtom: next.centralAtom,
+        selectedBond: null,
+      })
+      return
+    }
     const next = addSubstituent(state.builder, state.builder.paletteElement)
     if (next === state.builder) return
     commitBuilder(next, {
@@ -632,6 +582,25 @@ const refreshUi = bindControls(app, {
     }
     render()
   },
+  onBuilderFillHydrogens() {
+    const next = fillHydrogens(state.builder)
+    if (next === state.builder) return
+    commitBuilder(next)
+  },
+  onBuilderDeleteSelected() {
+    if (!state.builder.atoms.length) return
+    const targetIndex =
+      state.selectedSide === 'A' &&
+      state.selectedAtom !== null &&
+      state.selectedAtom < state.builder.atoms.length
+        ? state.selectedAtom
+        : state.builder.centralAtom
+    commitBuilder(removeAtom(state.builder, targetIndex), {
+      selectedSide: null,
+      selectedAtom: null,
+      selectedBond: null,
+    })
+  },
   onBuilderClear() {
     if (!state.builder.atoms.length && !state.builder.bonds.length) return
     commitBuilder(createEmptyBuilder(), {
@@ -648,6 +617,9 @@ const refreshUi = bindControls(app, {
   },
   onBuilderSnapVsepr() {
     commitBuilder(snapToVsepr(state.builder))
+  },
+  onBuilderSnapWholeVsepr() {
+    commitBuilder(snapWholeMoleculeToVsepr(state.builder))
   },
   onBuilderUndo() {
     undoBuilder()
@@ -684,11 +656,10 @@ const refreshUi = bindControls(app, {
 
 function handleAtomSelect(side: 'A' | 'B', index: number) {
   if (isBuilderMode(state.mode)) {
-    const tool = state.builder.tool
-    if (tool === 'delete') {
-      commitBuilder(removeAtom(state.builder, index), {
-        selectedSide: null,
-        selectedAtom: null,
+    if (index !== state.builder.centralAtom) {
+      commitBuilder(setActiveCenter(state.builder, index), {
+        selectedSide: 'A',
+        selectedAtom: index,
         selectedBond: null,
       })
       return

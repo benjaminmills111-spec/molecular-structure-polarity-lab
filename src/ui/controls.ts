@@ -5,10 +5,9 @@ import {
 } from '../data/elements'
 import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
 import {
-  builderStericCount,
-  centralBondCount,
-  MAX_CENTRAL_LONE_PAIRS,
-  MAX_STERIC_NUMBER,
+  canAddBondToCenter,
+  maxLonePairsForAtom,
+  totalNeededHydrogens,
   type BuilderPaletteTarget,
   type BuilderTool,
 } from '../model/builder'
@@ -55,10 +54,13 @@ export interface ControlHandlers {
   onBuilderAddSubstituent: () => void
   onBuilderLonePairs: (count: number) => void
   onBuilderBondOrder: (order: 1 | 2 | 3) => void
+  onBuilderFillHydrogens: () => void
+  onBuilderDeleteSelected: () => void
   onBuilderClear: () => void
   onBuilderSnapBond: (bondIndex: number) => void
   onBuilderSetBondOrder: (bondIndex: number, order: 1 | 2 | 3) => void
   onBuilderSnapVsepr: () => void
+  onBuilderSnapWholeVsepr: () => void
   onBuilderUndo: () => void
   onBuilderRedo: () => void
   onBuilderLoadVisualizer: () => void
@@ -88,7 +90,7 @@ const OVERLAY_META: { key: keyof OverlayState; label: string; modes: LabMode[] }
     {
       key: 'lonePairs',
       label: 'Lone pairs',
-      modes: ['geometry', 'explore', 'polarity', 'builder'],
+      modes: ['geometry', 'explore', 'polarity', 'induced', 'builder'],
     },
     {
       key: 'bondLengths',
@@ -111,9 +113,8 @@ const TOOL_META: { id: BuilderTool; label: string; hint: string }[] = [
   {
     id: 'substituent',
     label: 'Add substituent',
-    hint: 'Click empty space (or the Add button) to attach a substituent to the central atom',
+    hint: 'Use the left panel to add substituents, or click an atom in 3D to set it as the central atom',
   },
-  { id: 'move', label: 'Move', hint: 'Drag substituents around the central atom' },
   {
     id: 'delete',
     label: 'Delete',
@@ -556,7 +557,7 @@ export function bindControls(
 
   const onBuilderClick = (e: Event) => {
     const t = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-make-center], [data-builder-lp], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
+      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-make-center], [data-builder-lp], [data-builder-fill-h], [data-builder-delete-selected], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-snap-whole-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
     )
     if (!t) return
     if (t.dataset.builderTool) {
@@ -587,11 +588,20 @@ export function bindControls(
     if (t.dataset.builderLp !== undefined) {
       handlers.onBuilderLonePairs(parseInt(t.dataset.builderLp, 10))
     }
+    if (t.hasAttribute('data-builder-fill-h')) {
+      handlers.onBuilderFillHydrogens()
+    }
+    if (t.hasAttribute('data-builder-delete-selected')) {
+      handlers.onBuilderDeleteSelected()
+    }
     if (t.hasAttribute('data-builder-clear')) {
       handlers.onBuilderClear()
     }
     if (t.hasAttribute('data-builder-snap-vsepr')) {
       handlers.onBuilderSnapVsepr()
+    }
+    if (t.hasAttribute('data-builder-snap-whole-vsepr')) {
+      handlers.onBuilderSnapWholeVsepr()
     }
     if (t.hasAttribute('data-builder-undo')) {
       handlers.onBuilderUndo()
@@ -850,9 +860,7 @@ export function bindControls(
     if (builder) {
       const centralIdx = state.builder.centralAtom
       const centralAtom = state.builder.atoms[centralIdx] ?? null
-      const steric = builderStericCount(state.builder)
       const hasCentral = centralAtom !== null
-      const pickingSub = state.builder.paletteTarget === 'substituent'
       const lpTargetIdx =
         hasCentral &&
         state.selectedSide === 'A' &&
@@ -862,60 +870,48 @@ export function bindControls(
           : centralIdx
       const lpAtom = state.builder.atoms[lpTargetIdx] ?? null
       const lpCount = lpAtom?.lonePairs ?? 0
-      const maxLp =
-        lpTargetIdx === centralIdx
-          ? Math.min(
-              MAX_CENTRAL_LONE_PAIRS,
-              Math.max(0, MAX_STERIC_NUMBER - centralBondCount(state.builder)),
-            )
-          : MAX_CENTRAL_LONE_PAIRS
+      const maxLp = hasCentral ? maxLonePairsForAtom(state.builder, lpTargetIdx) : 0
       const lpTargetLabel = lpAtom
         ? lpTargetIdx === centralIdx
           ? `${lpAtom.element} (center)`
           : `${lpAtom.element} (atom ${lpTargetIdx + 1})`
         : 'atom'
-      const canMakeCenter = hasCentral && lpAtom !== null && lpTargetIdx !== centralIdx
-      const canAddSub = hasCentral && pickingSub && steric < MAX_STERIC_NUMBER
-      const activePaletteEl =
-        !pickingSub && centralAtom
-          ? centralAtom.element
-          : state.builder.paletteElement
+      const canAdd =
+        !hasCentral ||
+        canAddBondToCenter(
+          state.builder,
+          state.builder.paletteElement,
+          state.builder.bondOrder,
+        )
+      const neededH = hasCentral ? totalNeededHydrogens(state.builder) : 0
+      const activePaletteEl = state.builder.paletteElement
       left.innerHTML = `
         <section class="control-block">
           <h2>Build</h2>
-          <p class="help">Pick a central atom, then add substituents and lone pairs.</p>
-          <div class="builder-history">
-            <button type="button" class="tool-btn ${!pickingSub ? 'active' : ''}"
-              data-builder-target="central">Central atom${centralAtom ? `: ${centralAtom.element}` : ''}</button>
-            <button type="button" class="tool-btn ${pickingSub ? 'active' : ''}"
-              data-builder-target="substituent" ${hasCentral ? '' : 'disabled'}>Substituent</button>
-          </div>
+          <p class="help">${
+            hasCentral
+              ? 'Click any atom in 3D to make it the center; click a bond to cycle order.'
+              : 'Pick an element below and click Add to place the central atom.'
+          }</p>
           ${paletteHtml(activePaletteEl)}
-          ${
-            pickingSub && hasCentral
-              ? `
-          <div class="builder-bond-group">
-            <span class="field-label">Bond type</span>
-            <div class="builder-tools-3" role="group" aria-label="Bond order">
-              <button type="button" class="tool-btn ${state.builder.bondOrder === 1 ? 'active' : ''}"
-                data-builder-bond-order="1">— Single</button>
-              <button type="button" class="tool-btn ${state.builder.bondOrder === 2 ? 'active' : ''}"
-                data-builder-bond-order="2">= Double</button>
-              <button type="button" class="tool-btn ${state.builder.bondOrder === 3 ? 'active' : ''}"
-                data-builder-bond-order="3">≡ Triple</button>
-            </div>
-            <p class="help bond-type-note">Tip: click a bond in 3D to cycle its order.</p>
-            <button type="button" class="primary-btn" data-builder-add-sub ${canAddSub ? '' : 'disabled'}>
+          <div class="builder-add-row ${hasCentral ? 'has-bonds' : ''}">
+            <button type="button" class="primary-btn" data-builder-add-sub ${canAdd ? '' : 'disabled'}>
               + Add ${state.builder.paletteElement}
             </button>
-          </div>`
-              : `<p class="help">${hasCentral ? 'Pick an element above to change the central atom, or switch to Substituent.' : 'Pick an element above to set the central atom.'}</p>`
-          }
-          ${
-            canMakeCenter && lpAtom
-              ? `<button type="button" class="primary-btn" data-builder-make-center="${lpTargetIdx}">Set ${lpAtom.element} as central atom</button>`
-              : ''
-          }
+            ${
+              hasCentral
+                ? `
+            <div class="builder-bond-strip" role="group" aria-label="Bond order">
+              <button type="button" class="tool-btn ${state.builder.bondOrder === 1 ? 'active' : ''}"
+                data-builder-bond-order="1" title="Single bond (click any bond in 3D to cycle)">—</button>
+              <button type="button" class="tool-btn ${state.builder.bondOrder === 2 ? 'active' : ''}"
+                data-builder-bond-order="2" title="Double bond (click any bond in 3D to cycle)">=</button>
+              <button type="button" class="tool-btn ${state.builder.bondOrder === 3 ? 'active' : ''}"
+                data-builder-bond-order="3" title="Triple bond (click any bond in 3D to cycle)">≡</button>
+            </div>`
+                : ''
+            }
+          </div>
           <div class="builder-lp-row">
             <span class="field-label">Lone pairs · ${lpTargetLabel}</span>
             <div class="builder-lp-stepper">
@@ -926,12 +922,13 @@ export function bindControls(
                 ${!hasCentral || lpCount >= maxLp ? 'disabled' : ''}>+</button>
             </div>
           </div>
-          <div class="builder-tools-3">
-            ${TOOL_META.map(
-              (t) => `
-              <button type="button" class="tool-btn ${state.builder.tool === t.id ? 'active' : ''}"
-                data-builder-tool="${t.id}" ${hasCentral ? '' : 'disabled'}>${t.id === 'substituent' ? 'Add' : t.label}</button>`,
-            ).join('')}
+          <div class="builder-history">
+            <button type="button" class="tool-btn" data-builder-fill-h
+              title="Saturate open valences with hydrogens"
+              ${neededH > 0 ? '' : 'disabled'}>Fill H${neededH > 0 ? ` (+${neededH})` : ''}</button>
+            <button type="button" class="tool-btn danger-btn"
+              data-builder-delete-selected
+              ${hasCentral ? '' : 'disabled'}>Delete ${lpAtom ? lpAtom.element : 'atom'}</button>
           </div>
           <div class="builder-tools-3">
             <button type="button" class="tool-btn" data-builder-undo ${canUndo ? '' : 'disabled'}>Undo</button>
@@ -942,10 +939,9 @@ export function bindControls(
 
         <section class="control-block">
           <h2>VSEPR</h2>
-          <p class="help">${stericSummary(vsepr)}</p>
-          <button type="button" class="primary-btn" data-builder-snap-vsepr
-            ${vsepr?.canSnap ? '' : 'disabled'}>
-            Snap to ${vsepr?.molecularGeometry ?? 'VSEPR'}
+          <button type="button" class="primary-btn" data-builder-snap-whole-vsepr
+            ${state.builder.atoms.length >= 2 ? '' : 'disabled'}>
+            Snap whole molecule to VSEPR
           </button>
         </section>
 
@@ -1087,7 +1083,7 @@ export function bindControls(
       <section class="control-block lewis-block">
         <h2>Lewis Structure</h2>
         <div class="lewis-card">
-          ${renderLewisSvg(resolved)}
+          ${renderLewisSvg(resolved, state.selectedSide === 'A' ? state.selectedAtom : null)}
         </div>
       </section>
       `
@@ -1185,24 +1181,15 @@ export function bindControls(
             : ''
         }
         ${
-          induced
+          induced || builder
             ? ''
-            : builder
-              ? showPolarity && resolved.atoms.length >= 2
+            : def.notes
+              ? `<p class="verdict">${def.notes}</p>`
+              : showPolarity && resolved.atoms.length >= 2
                 ? `<p class="verdict">${polarity.verdict}</p>`
                 : ''
-              : def.notes
-                ? `<p class="verdict">${def.notes}</p>`
-                : showPolarity && resolved.atoms.length >= 2
-                  ? `<p class="verdict">${polarity.verdict}</p>`
-                  : ''
         }
         ${hbondCallout}
-        ${
-          builder && !state.builder.atoms.length
-            ? `<p class="verdict">Choose an element and click the workspace to place your first atom.</p>`
-            : ''
-        }
       </section>
     `
   }

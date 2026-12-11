@@ -483,9 +483,186 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   return { ...builder, atoms }
 }
 
-/** Build a catalog-ready MoleculeDef enriched with VSEPR labels. */
+/**
+ * Snap every center in the molecule to its VSEPR geometry in BFS order from
+ * `builder.centralAtom`, aligning each child's incoming bond to its parent and
+ * applying a staggered / anti-periplanar dihedral twist around the bond axis.
+ */
+export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
+  if (builder.atoms.length < 2) return builder
+
+  const adj = new Map<number, number[]>()
+  const bondOrderMap = new Map<string, 1 | 2 | 3>()
+  for (let i = 0; i < builder.atoms.length; i++) adj.set(i, [])
+  for (const b of builder.bonds) {
+    adj.get(b.a)?.push(b.b)
+    adj.get(b.b)?.push(b.a)
+    bondOrderMap.set(`${b.a}:${b.b}`, b.order)
+    bondOrderMap.set(`${b.b}:${b.a}`, b.order)
+  }
+
+  const root = builder.centralAtom
+  const positions: Vec3[] = builder.atoms.map((a) => [...a.position] as Vec3)
+  positions[root] = [0, 0, 0]
+  const lonePairDirsByAtom: (Vec3[] | undefined)[] = builder.atoms.map(
+    () => undefined,
+  )
+
+  const placed = new Set<number>([root])
+  const parentOf = new Map<number, number>()
+  const queue: number[] = [root]
+
+  while (queue.length > 0) {
+    const u = queue.shift()!
+    const parent = parentOf.get(u) ?? null
+    const neighbors = adj.get(u) ?? []
+    const children = neighbors.filter((v) => !placed.has(v))
+    const lp = builder.atoms[u].lonePairs
+    const sn = neighbors.length + lp
+    const slots = electronDomainSlots(sn, neighbors.length, lp)
+    if (!slots || slots.ligandDirs.length < neighbors.length) continue
+
+    if (parent === null) {
+      // Root center: place children along canonical VSEPR ligand directions
+      children.forEach((child, k) => {
+        const dir = normalize(slots.ligandDirs[k])
+        const order = bondOrderMap.get(`${u}:${child}`) ?? 1
+        const len = defaultBondLength(
+          builder.atoms[u].element,
+          builder.atoms[child].element,
+          order,
+        )
+        positions[child] = [
+          positions[u][0] + dir[0] * len,
+          positions[u][1] + dir[1] * len,
+          positions[u][2] + dir[2] * len,
+        ]
+        placed.add(child)
+        parentOf.set(child, u)
+        queue.push(child)
+      })
+      if (slots.lonePairDirs.length > 0) {
+        lonePairDirsByAtom[u] = slots.lonePairDirs.map((d) => normalize(d))
+      }
+      continue
+    }
+
+    // Non-root atom: align slot 0 to point toward parent
+    const dirToParent = normalize(sub(positions[parent], positions[u]))
+    const rot = rotationFromUnitVectors(slots.ligandDirs[0], dirToParent)
+    let orientedLigands = slots.ligandDirs.map((d) =>
+      normalize(rotateVector(d, rot.axis, rot.angle)),
+    )
+    let orientedLps = slots.lonePairDirs.map((d) =>
+      normalize(rotateVector(d, rot.axis, rot.angle)),
+    )
+
+    // Apply anti-periplanar / staggered dihedral twist around dirToParent
+    const parentNeighbors = (adj.get(parent) ?? []).filter((v) => v !== u)
+    if (parentNeighbors.length > 0 && orientedLigands.length > 1) {
+      const refDelta = sub(positions[parentNeighbors[0]], positions[parent])
+      const proj = (v: Vec3): Vec3 => {
+        const d = dot(v, dirToParent)
+        return [
+          v[0] - dirToParent[0] * d,
+          v[1] - dirToParent[1] * d,
+          v[2] - dirToParent[2] * d,
+        ]
+      }
+      const pRef = proj(refDelta)
+      const pChild = proj(orientedLigands[1])
+      const lenRef = Math.hypot(pRef[0], pRef[1], pRef[2])
+      const lenChild = Math.hypot(pChild[0], pChild[1], pChild[2])
+      if (lenRef > 1e-4 && lenChild > 1e-4) {
+        const uRef: Vec3 = [pRef[0] / lenRef, pRef[1] / lenRef, pRef[2] / lenRef]
+        const uChild: Vec3 = [
+          pChild[0] / lenChild,
+          pChild[1] / lenChild,
+          pChild[2] / lenChild,
+        ]
+        // Target anti (180 deg) from uRef so chains zig-zag and methyls stagger
+        const target: Vec3 = [-uRef[0], -uRef[1], -uRef[2]]
+        const cosA = Math.max(-1, Math.min(1, dot(uChild, target)))
+        const crossVec: Vec3 = [
+          uChild[1] * target[2] - uChild[2] * target[1],
+          uChild[2] * target[0] - uChild[0] * target[2],
+          uChild[0] * target[1] - uChild[1] * target[0],
+        ]
+        const sinA = dot(crossVec, dirToParent)
+        const twist = Math.atan2(sinA, cosA)
+        orientedLigands = orientedLigands.map((d) =>
+          normalize(rotateVector(d, dirToParent, twist)),
+        )
+        orientedLps = orientedLps.map((d) =>
+          normalize(rotateVector(d, dirToParent, twist)),
+        )
+      }
+    }
+
+    children.forEach((child, k) => {
+      const dir = orientedLigands[k + 1]
+      if (!dir) return
+      const order = bondOrderMap.get(`${u}:${child}`) ?? 1
+      const len = defaultBondLength(
+        builder.atoms[u].element,
+        builder.atoms[child].element,
+        order,
+      )
+      positions[child] = [
+        positions[u][0] + dir[0] * len,
+        positions[u][1] + dir[1] * len,
+        positions[u][2] + dir[2] * len,
+      ]
+      placed.add(child)
+      parentOf.set(child, u)
+      queue.push(child)
+    })
+    if (orientedLps.length > 0) {
+      lonePairDirsByAtom[u] = orientedLps
+    }
+  }
+
+  return {
+    ...builder,
+    atoms: builder.atoms.map((a, i) => ({
+      ...a,
+      position: positions[i],
+      lonePairDirs: lonePairDirsByAtom[i],
+    })),
+  }
+}
+
+/** Build a catalog-ready MoleculeDef enriched with VSEPR labels, centered at its geometric center. */
 export function builderToStudyDef(builder: BuilderState): MoleculeDef {
-  const base = builderToDef(builder)
+  const raw = builderToDef(builder)
+  const n = raw.atoms.length
+  let cx = 0
+  let cy = 0
+  let cz = 0
+  if (n > 0) {
+    for (const a of raw.atoms) {
+      cx += a.position[0]
+      cy += a.position[1]
+      cz += a.position[2]
+    }
+    cx /= n
+    cy /= n
+    cz /= n
+  }
+  const base: MoleculeDef =
+    n > 0
+      ? {
+          ...raw,
+          atoms: raw.atoms.map((a) => ({
+            ...a,
+            position: [
+              a.position[0] - cx,
+              a.position[1] - cy,
+              a.position[2] - cz,
+            ] as [number, number, number],
+          })),
+        }
+      : raw
   const suggestion = suggestVsepr(builder)
   if (!suggestion) return base
   return {

@@ -1063,24 +1063,36 @@ export class MoleculeScene {
         away.add(center.clone().sub(this.worldVec(resolved.atoms[other].position, placement)))
         bonded++
       }
-      if (bonded === 0 || away.lengthSq() < 1e-6) away.set(0, 1, 0)
-      else away.normalize()
+      if (bonded === 0 && atom.lonePairs === 4) {
+        const tet: [number, number, number][] = [
+          [1, 1, 1],
+          [1, -1, -1],
+          [-1, 1, -1],
+          [-1, -1, 1],
+        ]
+        for (const [x, y, z] of tet) {
+          dirs.push(new THREE.Vector3(x, y, z).normalize())
+        }
+      } else {
+        if (bonded === 0 || away.lengthSq() < 1e-6) away.set(0, 1, 0)
+        else away.normalize()
 
-      const perp =
-        Math.abs(away.y) < 0.9
-          ? new THREE.Vector3().crossVectors(away, new THREE.Vector3(0, 1, 0)).normalize()
-          : new THREE.Vector3().crossVectors(away, new THREE.Vector3(1, 0, 0)).normalize()
-      const binormal = new THREE.Vector3().crossVectors(away, perp).normalize()
+        const perp =
+          Math.abs(away.y) < 0.9
+            ? new THREE.Vector3().crossVectors(away, new THREE.Vector3(0, 1, 0)).normalize()
+            : new THREE.Vector3().crossVectors(away, new THREE.Vector3(1, 0, 0)).normalize()
+        const binormal = new THREE.Vector3().crossVectors(away, perp).normalize()
 
-      for (let i = 0; i < atom.lonePairs; i++) {
-        const angle = atom.lonePairs === 1 ? 0 : ((i - (atom.lonePairs - 1) / 2) * Math.PI) / 3
-        dirs.push(
-          away
-            .clone()
-            .addScaledVector(perp, Math.sin(angle) * 0.55)
-            .addScaledVector(binormal, Math.cos(angle) * 0.15)
-            .normalize(),
-        )
+        for (let i = 0; i < atom.lonePairs; i++) {
+          const angle = atom.lonePairs === 1 ? 0 : ((i - (atom.lonePairs - 1) / 2) * Math.PI) / 3
+          dirs.push(
+            away
+              .clone()
+              .addScaledVector(perp, Math.sin(angle) * 0.55)
+              .addScaledVector(binormal, Math.cos(angle) * 0.15)
+              .normalize(),
+          )
+        }
       }
     }
 
