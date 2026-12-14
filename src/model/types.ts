@@ -124,10 +124,7 @@ export function overlaysForMode(mode: LabMode): OverlayState {
     case 'builder':
       return {
         ...DEFAULT_OVERLAYS,
-        bondLengths: true,
         lonePairs: true,
-        enColors: true,
-        netDipole: true,
       }
     case 'explore':
     default:

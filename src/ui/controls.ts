@@ -5,7 +5,7 @@ import {
 } from '../data/elements'
 import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
 import {
-  canAddBondToCenter,
+  canAddBondToAtom,
   maxLonePairsForAtom,
   totalNeededHydrogens,
   type BuilderPaletteTarget,
@@ -52,6 +52,7 @@ export interface ControlHandlers {
   onBuilderElement: (element: string) => void
   onBuilderSetActiveCenter: (atomIndex: number) => void
   onBuilderAddSubstituent: () => void
+  onBuilderAutoSelectAdded: (enabled: boolean) => void
   onBuilderLonePairs: (count: number) => void
   onBuilderBondOrder: (order: 1 | 2 | 3) => void
   onBuilderFillHydrogens: () => void
@@ -116,9 +117,14 @@ const TOOL_META: { id: BuilderTool; label: string; hint: string }[] = [
     hint: 'Use the left panel to add substituents, or click an atom in 3D to set it as the central atom',
   },
   {
+    id: 'bond',
+    label: 'Bond',
+    hint: 'Click an atom to bond it to the selected atom',
+  },
+  {
     id: 'delete',
     label: 'Delete',
-    hint: 'Click a substituent to remove it (clicking the center clears the molecule)',
+    hint: 'Delete the selected atom from the left panel',
   },
 ]
 
@@ -537,6 +543,9 @@ export function bindControls(
     if (t instanceof HTMLInputElement && t.dataset.overlay) {
       handlers.onOverlay(t.dataset.overlay as keyof OverlayState, t.checked)
     }
+    if (t instanceof HTMLInputElement && t.hasAttribute('data-builder-auto-select')) {
+      handlers.onBuilderAutoSelectAdded(t.checked)
+    }
   })
 
   left.addEventListener('input', (e) => {
@@ -876,22 +885,38 @@ export function bindControls(
           ? `${lpAtom.element} (center)`
           : `${lpAtom.element} (atom ${lpTargetIdx + 1})`
         : 'atom'
+      const addParent =
+        hasCentral &&
+        state.selectedSide === 'A' &&
+        state.selectedAtom !== null &&
+        state.selectedAtom < state.builder.atoms.length
+          ? state.selectedAtom
+          : centralIdx
       const canAdd =
         !hasCentral ||
-        canAddBondToCenter(
+        canAddBondToAtom(
           state.builder,
+          addParent,
           state.builder.paletteElement,
           state.builder.bondOrder,
         )
       const neededH = hasCentral ? totalNeededHydrogens(state.builder) : 0
       const activePaletteEl = state.builder.paletteElement
+      const bondFromReady =
+        state.builder.tool === 'bond' &&
+        state.selectedSide === 'A' &&
+        state.selectedAtom !== null
       left.innerHTML = `
         <section class="control-block">
           <h2>Build</h2>
           <p class="help">${
-            hasCentral
-              ? 'Click any atom in 3D to make it the center; click a bond to cycle order.'
-              : 'Pick an element below and click Add to place the central atom.'
+            !hasCentral
+              ? 'Pick an element below and click Add to place the central atom.'
+              : state.builder.tool === 'bond'
+                ? bondFromReady
+                  ? `Bond mode: click a second atom to connect it to ${lpAtom?.element ?? 'the selection'} (bond order ${state.builder.bondOrder}).`
+                  : 'Bond mode: click the first atom, then the second atom to connect them.'
+                : 'Add attaches to the selected atom. Click an atom to choose where the next Add goes; Bond then click two atoms to close a ring.'
           }</p>
           ${paletteHtml(activePaletteEl)}
           <div class="builder-add-row ${hasCentral ? 'has-bonds' : ''}">
@@ -912,6 +937,10 @@ export function bindControls(
                 : ''
             }
           </div>
+          <label class="builder-add-opt" title="On: after Add, the new non-H atom becomes selected and the central atom. Off: keep the current center until you click another atom.">
+            <input type="checkbox" data-builder-auto-select ${state.builder.autoSelectAdded ? 'checked' : ''} />
+            <span>After Add, make new atom central <span class="builder-add-opt-hint">(skips H)</span></span>
+          </label>
           <div class="builder-lp-row">
             <span class="field-label">Lone pairs · ${lpTargetLabel}</span>
             <div class="builder-lp-stepper">
@@ -922,10 +951,14 @@ export function bindControls(
                 ${!hasCentral || lpCount >= maxLp ? 'disabled' : ''}>+</button>
             </div>
           </div>
-          <div class="builder-history">
+          <div class="builder-tools-3">
             <button type="button" class="tool-btn" data-builder-fill-h
               title="Saturate open valences with hydrogens"
               ${neededH > 0 ? '' : 'disabled'}>Fill H${neededH > 0 ? ` (+${neededH})` : ''}</button>
+            <button type="button" class="tool-btn ${state.builder.tool === 'bond' ? 'active' : ''}"
+              data-builder-tool="bond"
+              title="Bond an existing atom to the active center"
+              ${hasCentral ? '' : 'disabled'}>Bond</button>
             <button type="button" class="tool-btn danger-btn"
               data-builder-delete-selected
               ${hasCentral ? '' : 'disabled'}>Delete ${lpAtom ? lpAtom.element : 'atom'}</button>
@@ -941,7 +974,7 @@ export function bindControls(
           <h2>VSEPR</h2>
           <button type="button" class="primary-btn" data-builder-snap-whole-vsepr
             ${state.builder.atoms.length >= 2 ? '' : 'disabled'}>
-            Snap whole molecule to VSEPR
+            Snap molecule to VSEPR
           </button>
         </section>
 
@@ -1060,8 +1093,6 @@ export function bindControls(
           <div><dt>Type</dt><dd id="inspect-type">${interaction.interactionType}</dd></div>
           <div><dt>A · ${def.formula}</dt><dd id="inspect-mol-a" class="${interaction.basePolarA ? 'polar-yes' : 'polar-no'}">${interaction.basePolarA ? 'Polar' : 'Nonpolar'}</dd></div>
           <div><dt>B · ${molB.formula}</dt><dd id="inspect-mol-b" class="${interaction.basePolarB ? 'polar-yes' : 'polar-no'}">${interaction.basePolarB ? 'Polar' : 'Nonpolar'}</dd></div>
-          <div><dt>Cloud lean A</dt><dd id="inspect-warp-a">${interaction.warpA.toFixed(2)} Å</dd></div>
-          <div><dt>Cloud lean B</dt><dd id="inspect-warp-b">${interaction.warpB.toFixed(2)} Å</dd></div>
         `
         : ''
 
@@ -1109,15 +1140,15 @@ export function bindControls(
             ${
               stericInfo
                 ? `
-            <div><dt>Hybridization</dt><dd><span class="hybrid-badge">${stericInfo.hybridization}</span></dd></div>
+            <div><dt>Hybridization (central atom)</dt><dd><span class="hybrid-badge">${stericInfo.hybridization}</span></dd></div>
             <div><dt>Steric domains</dt><dd>${stericInfo.steric} <span class="steric-detail">(${stericInfo.bonded} bond + ${stericInfo.lonePairs} lone)</span></dd></div>`
                 : ''
             }
           `
           }
           ${
-            showGeometry && resolved.atoms.length >= 3
-              ? `<div><dt>Bond angles</dt><dd>${formatAngleList(def.bondAngles.length && !builder ? def.bondAngles : angles)}</dd></div>`
+            showGeometry && !builder && resolved.atoms.length >= 3
+              ? `<div><dt>Bond angles</dt><dd>${formatAngleList(def.bondAngles.length ? def.bondAngles : angles)}</dd></div>`
               : ''
           }
           ${
@@ -1142,7 +1173,11 @@ export function bindControls(
           ${
             showPolarity
               ? `
-            <div><dt>Largest ΔEN</dt><dd>${polarity.maxDeltaEN.toFixed(2)}</dd></div>
+            ${
+              builder
+                ? ''
+                : `<div><dt>Largest ΔEN</dt><dd>${polarity.maxDeltaEN.toFixed(2)}</dd></div>`
+            }
             <div><dt>Polarity</dt><dd class="${polarity.isPolar ? 'polar-yes' : 'polar-no'}">${
               resolved.atoms.length < 2
                 ? '—'

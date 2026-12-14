@@ -95,6 +95,174 @@ function escapeXml(s: string): string {
     .replace(/>/g, '&gt;')
 }
 
+/** Shortest cycle through non-hydrogen atoms (C₃–C₈ rings, etc.). */
+function findShortestHeavyCycle(
+  atoms: ResolvedMolecule['atoms'],
+  bonds: ResolvedMolecule['bonds'],
+): number[] | null {
+  const heavy = new Set(
+    atoms.filter((a) => a.element !== 'H').map((a) => a.index),
+  )
+  if (heavy.size < 3) return null
+
+  const adj = new Map<number, number[]>()
+  for (const idx of heavy) adj.set(idx, [])
+  const heavyBonds: { a: number; b: number }[] = []
+  for (const b of bonds) {
+    if (!heavy.has(b.a) || !heavy.has(b.b)) continue
+    adj.get(b.a)?.push(b.b)
+    adj.get(b.b)?.push(b.a)
+    heavyBonds.push({ a: b.a, b: b.b })
+  }
+  if (heavyBonds.length < 3) return null
+
+  let best: number[] | null = null
+  for (const edge of heavyBonds) {
+    const prev = new Map<number, number>()
+    const queue = [edge.a]
+    prev.set(edge.a, -1)
+    while (queue.length) {
+      const u = queue.shift()!
+      if (u === edge.b) break
+      for (const v of adj.get(u) ?? []) {
+        if (u === edge.a && v === edge.b) continue
+        if (prev.has(v)) continue
+        prev.set(v, u)
+        queue.push(v)
+      }
+    }
+    if (!prev.has(edge.b)) continue
+    const path: number[] = []
+    for (let cur: number | undefined = edge.b; cur !== undefined && cur >= 0; ) {
+      path.push(cur)
+      const p = prev.get(cur)
+      if (p === undefined || p < 0) break
+      cur = p
+    }
+    path.reverse()
+    if (path[0] !== edge.a || path[path.length - 1] !== edge.b) continue
+    if (path.length < 3) continue
+    if (!best || path.length < best.length) best = path
+  }
+  return best
+}
+
+/** Fit current positions into an expandable scrollable viewBox centered on the content. */
+function fitPositions(pos: Map<number, Pt>): { svgW: number; svgH: number } {
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  for (const p of pos.values()) {
+    minX = Math.min(minX, p.x)
+    maxX = Math.max(maxX, p.x)
+    minY = Math.min(minY, p.y)
+    maxY = Math.max(maxY, p.y)
+  }
+  const pad = 34
+  const spanX = Math.max(1, maxX - minX)
+  const spanY = Math.max(1, maxY - minY)
+  const svgW = Math.max(W, Math.ceil(spanX + pad * 2))
+  const svgH = Math.max(H, Math.ceil(spanY + pad * 2))
+  const midX = (minX + maxX) / 2
+  const midY = (minY + maxY) / 2
+  for (const [idx, p] of pos.entries()) {
+    pos.set(idx, {
+      x: svgW / 2 + (p.x - midX),
+      y: svgH / 2 + (p.y - midY),
+    })
+  }
+  return { svgW, svgH }
+}
+
+/**
+ * Place a detected heavy-atom ring as a regular polygon, then attach remaining
+ * atoms (H, side chains) radially outside the ring.
+ */
+function layoutCyclic(
+  atoms: ResolvedMolecule['atoms'],
+  bonds: ResolvedMolecule['bonds'],
+  ring: number[],
+  pos: Map<number, Pt>,
+): void {
+  const n = ring.length
+  const ringR = n <= 3 ? 46 : n <= 5 ? 54 : n <= 6 ? 60 : 66
+  const step = 40
+  const ringSet = new Set(ring)
+
+  for (let i = 0; i < n; i++) {
+    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n
+    pos.set(ring[i], {
+      x: Math.cos(ang) * ringR,
+      y: Math.sin(ang) * ringR,
+    })
+  }
+
+  const adj = new Map<number, number[]>()
+  for (const a of atoms) adj.set(a.index, [])
+  for (const b of bonds) {
+    adj.get(b.a)?.push(b.b)
+    adj.get(b.b)?.push(b.a)
+  }
+
+  const parentAngle = new Map<number, number>()
+  const queue = [...ring]
+  const visited = new Set(ring)
+  // Seed outward angle for each ring atom (radial from origin)
+  for (const idx of ring) {
+    const p = pos.get(idx)!
+    parentAngle.set(idx, Math.atan2(p.y, p.x))
+  }
+
+  while (queue.length) {
+    const cur = queue.shift()!
+    const cp = pos.get(cur)!
+    const children = (adj.get(cur) ?? []).filter((nb) => !visited.has(nb))
+    if (!children.length) continue
+
+    const radial = parentAngle.get(cur) ?? Math.atan2(cp.y, cp.x)
+    let childAngles: number[]
+    if (ringSet.has(cur)) {
+      // Substituents on the ring point outward, fanned around the radial direction
+      if (children.length === 1) {
+        childAngles = [radial]
+      } else if (children.length === 2) {
+        childAngles = [radial - deg(32), radial + deg(32)]
+      } else {
+        const spread = deg(Math.min(140, 40 * (children.length - 1)))
+        childAngles = children.map(
+          (_, i) =>
+            radial - spread / 2 + (spread * i) / (children.length - 1),
+        )
+      }
+    } else {
+      const forward = radial
+      if (children.length === 1) {
+        childAngles = [forward]
+      } else if (children.length === 2) {
+        childAngles = [forward - deg(55), forward + deg(55)]
+      } else {
+        const spread = deg(160)
+        childAngles = children.map(
+          (_, i) =>
+            forward - spread / 2 + (spread * i) / (children.length - 1),
+        )
+      }
+    }
+
+    children.forEach((child, i) => {
+      visited.add(child)
+      const ang = childAngles[i] ?? radial
+      pos.set(child, {
+        x: cp.x + Math.cos(ang) * step,
+        y: cp.y + Math.sin(ang) * step,
+      })
+      parentAngle.set(child, ang)
+      queue.push(child)
+    })
+  }
+}
+
 /**
  * Renders a crisp, dark-HUD 2D Lewis structure SVG for any ResolvedMolecule.
  */
@@ -127,11 +295,16 @@ export function renderLewisSvg(
     return a.index - b.index
   })[0].index
 
+  const heavyCycle = findShortestHeavyCycle(atoms, bonds)
+
   if (atoms.length === 1) {
     pos.set(atoms[0].index, { x: CX, y: CY })
   } else if (atoms.length === 2) {
     pos.set(atoms[0].index, { x: CX - 42, y: CY })
     pos.set(atoms[1].index, { x: CX + 42, y: CY })
+  } else if (heavyCycle) {
+    layoutCyclic(atoms, bonds, heavyCycle, pos)
+    ;({ svgW, svgH } = fitPositions(pos))
   } else {
     const isMultiCenter = bonds.some((b) => b.a !== centerIdx && b.b !== centerIdx)
     if (!isMultiCenter) {
@@ -226,30 +399,7 @@ export function renderLewisSvg(
         })
       }
 
-      // Keep full legible scale and expand the canvas when larger than default viewBox
-      let minX = Infinity
-      let maxX = -Infinity
-      let minY = Infinity
-      let maxY = -Infinity
-      for (const p of pos.values()) {
-        minX = Math.min(minX, p.x)
-        maxX = Math.max(maxX, p.x)
-        minY = Math.min(minY, p.y)
-        maxY = Math.max(maxY, p.y)
-      }
-      const pad = 34
-      const spanX = Math.max(1, maxX - minX)
-      const spanY = Math.max(1, maxY - minY)
-      svgW = Math.max(W, Math.ceil(spanX + pad * 2))
-      svgH = Math.max(H, Math.ceil(spanY + pad * 2))
-      const midX = (minX + maxX) / 2
-      const midY = (minY + maxY) / 2
-      for (const [idx, p] of pos.entries()) {
-        pos.set(idx, {
-          x: svgW / 2 + (p.x - midX),
-          y: svgH / 2 + (p.y - midY),
-        })
-      }
+      ;({ svgW, svgH } = fitPositions(pos))
     }
   }
 

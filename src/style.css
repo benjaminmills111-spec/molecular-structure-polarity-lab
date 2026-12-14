@@ -2037,6 +2037,29 @@ select {
   padding: 7px 10px;
 }
 
+.builder-add-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 2px;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.builder-add-opt input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.builder-add-opt-hint {
+  opacity: 0.72;
+}
+
 .builder-bond-strip {
   display: grid;
   grid-template-columns: repeat(3, 30px);

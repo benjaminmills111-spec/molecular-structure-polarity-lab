@@ -5,6 +5,7 @@ import { resolveMolecule } from './model/geometry'
 import type { Vec3 } from './data/molecules'
 import {
   addSubstituent,
+  bondAtoms,
   createEmptyBuilder,
   fillHydrogens,
   removeAtom,
@@ -81,7 +82,7 @@ function cloudOpacityForMode(mode: LabMode, current: number): number {
     return current < 0.2 ? 0.55 : current
   }
   if (isInducedMode(mode)) return current < 0.35 ? 0.65 : current
-  if (isBuilderMode(mode)) return current < 0.35 ? 0.5 : current
+  if (isBuilderMode(mode)) return 0
   return current
 }
 
@@ -338,8 +339,6 @@ function patchInteractionInspector(
     strengthEl.innerHTML = `<span class="strength-${ix.strengthLabel.toLowerCase()}">${ix.strengthLabel}</span> · <span id="inspect-strength-pct">${Math.round(ix.strength * 100)}%</span>`
   }
   setText('inspect-type', ix.interactionType)
-  setText('inspect-warp-a', `${ix.warpA.toFixed(2)} Å`)
-  setText('inspect-warp-b', `${ix.warpB.toFixed(2)} Å`)
   setText('inspect-summary', ix.summary)
   const hbondBox = document.querySelector<HTMLElement>('#inspect-hbond')
   if (hbondBox) {
@@ -353,51 +352,49 @@ function patchInteractionInspector(
   if (tip) tip.textContent = ix.tip
 }
 
-let inducedRotateRaf: number | null = null
-
 function syncBuilderPointer() {
   const building = isBuilderMode(state.mode)
   scene.builderActive = building
   scene.inducedActive = isInducedMode(state.mode)
   scene.onEmptyClick = null
   scene.onAtomDrag = null
+  // IMF drag rotates the molecule group live in the scene; this commits the
+  // final orientation once on pointer-up and rebuilds clouds / H-bonds.
   scene.onInducedRotate = isInducedMode(state.mode)
     ? (side, rotations) => {
-        const apply = (o: MoleculeOrientation): MoleculeOrientation => {
-          let v: Vec3 = [o.x, o.y, o.z]
-          for (const r of rotations) {
-            v = composeOrientation(v, r.axis, r.angle)
+        if (rotations.length) {
+          const apply = (o: MoleculeOrientation): MoleculeOrientation => {
+            let v: Vec3 = [o.x, o.y, o.z]
+            for (const r of rotations) {
+              v = composeOrientation(v, r.axis, r.angle)
+            }
+            return { x: v[0], y: v[1], z: v[2] }
           }
-          return { x: v[0], y: v[1], z: v[2] }
-        }
-        if (side === 'A') {
-          state = { ...state, orientationA: apply(state.orientationA) }
-        } else {
-          state = { ...state, orientationB: apply(state.orientationB) }
-        }
-        if (inducedRotateRaf === null) {
-          inducedRotateRaf = requestAnimationFrame(() => {
-            inducedRotateRaf = null
-            const pack = softRender()
-            patchInteractionInspector(pack)
-          })
-        }
-      }
-    : null
-  scene.onBondClick = building
-    ? (bondIndex) => {
-        const bond = state.builder.bonds[bondIndex]
-        if (!bond) return
-        for (let step = 1; step <= 2; step++) {
-          const candidate = (((bond.order - 1 + step) % 3) + 1) as 1 | 2 | 3
-          const next = setBondOrder(state.builder, bondIndex, candidate)
-          if (next !== state.builder) {
-            commitBuilder(next)
-            return
+          if (side === 'A') {
+            state = { ...state, orientationA: apply(state.orientationA) }
+          } else {
+            state = { ...state, orientationB: apply(state.orientationB) }
           }
         }
+        const pack = softRender()
+        patchInteractionInspector(pack)
       }
     : null
+  scene.onBondClick =
+    building && state.builder.tool !== 'bond'
+      ? (bondIndex) => {
+          const bond = state.builder.bonds[bondIndex]
+          if (!bond) return
+          for (let step = 1; step <= 2; step++) {
+            const candidate = (((bond.order - 1 + step) % 3) + 1) as 1 | 2 | 3
+            const next = setBondOrder(state.builder, bondIndex, candidate)
+            if (next !== state.builder) {
+              commitBuilder(next)
+              return
+            }
+          }
+        }
+      : null
   scene.onAtomDragEnd = null
 }
 
@@ -510,9 +507,11 @@ const refreshUi = bindControls(app, {
     handleAtomSelect(side, index)
   },
   onBuilderTool(tool: BuilderTool) {
+    const nextTool =
+      tool === 'bond' && state.builder.tool === 'bond' ? 'substituent' : tool
     state = {
       ...state,
-      builder: { ...state.builder, tool },
+      builder: { ...state.builder, tool: nextTool },
     }
     render()
   },
@@ -542,21 +541,44 @@ const refreshUi = bindControls(app, {
       selectedBond: null,
     })
   },
+  onBuilderAutoSelectAdded(enabled) {
+    state = {
+      ...state,
+      builder: { ...state.builder, autoSelectAdded: enabled },
+    }
+    render()
+  },
   onBuilderAddSubstituent() {
     if (!state.builder.atoms.length) {
       const next = setCentralAtom(state.builder, state.builder.paletteElement)
-      commitBuilder(next, {
-        selectedSide: 'A',
-        selectedAtom: next.centralAtom,
-        selectedBond: null,
-      })
+      commitBuilder(
+        { ...next, tool: 'substituent' },
+        {
+          selectedSide: 'A',
+          selectedAtom: next.centralAtom,
+          selectedBond: null,
+        },
+      )
       return
     }
-    const next = addSubstituent(state.builder, state.builder.paletteElement)
+    const parent =
+      state.selectedSide === 'A' &&
+      state.selectedAtom !== null &&
+      state.selectedAtom < state.builder.atoms.length
+        ? state.selectedAtom
+        : state.builder.centralAtom
+    const element = state.builder.paletteElement
+    const next = addSubstituent(state.builder, element, undefined, parent)
     if (next === state.builder) return
-    commitBuilder(next, {
+    const newIndex = next.atoms.length - 1
+    const follow =
+      state.builder.autoSelectAdded && element !== 'H' && newIndex >= 0
+    const focused = follow
+      ? setActiveCenter({ ...next, tool: 'substituent' }, newIndex)
+      : { ...next, tool: 'substituent' }
+    commitBuilder(focused, {
       selectedSide: 'A',
-      selectedAtom: next.atoms.length - 1,
+      selectedAtom: follow ? newIndex : parent,
       selectedBond: null,
     })
   },
@@ -595,19 +617,27 @@ const refreshUi = bindControls(app, {
       state.selectedAtom < state.builder.atoms.length
         ? state.selectedAtom
         : state.builder.centralAtom
-    commitBuilder(removeAtom(state.builder, targetIndex), {
-      selectedSide: null,
-      selectedAtom: null,
-      selectedBond: null,
-    })
+    const next = removeAtom(state.builder, targetIndex)
+    commitBuilder(
+      { ...next, tool: 'substituent' },
+      {
+        selectedSide: null,
+        selectedAtom: null,
+        selectedBond: null,
+      },
+    )
   },
   onBuilderClear() {
     if (!state.builder.atoms.length && !state.builder.bonds.length) return
-    commitBuilder(createEmptyBuilder(), {
-      selectedSide: null,
-      selectedAtom: null,
-      selectedBond: null,
-    })
+    const empty = createEmptyBuilder()
+    commitBuilder(
+      { ...empty, autoSelectAdded: state.builder.autoSelectAdded },
+      {
+        selectedSide: null,
+        selectedAtom: null,
+        selectedBond: null,
+      },
+    )
   },
   onBuilderSnapBond(bondIndex) {
     commitBuilder(snapBondToTypical(state.builder, bondIndex))
@@ -656,6 +686,53 @@ const refreshUi = bindControls(app, {
 
 function handleAtomSelect(side: 'A' | 'B', index: number) {
   if (isBuilderMode(state.mode)) {
+    if (state.builder.tool === 'bond') {
+      const from =
+        state.selectedSide === 'A' &&
+        state.selectedAtom !== null &&
+        state.selectedAtom < state.builder.atoms.length
+          ? state.selectedAtom
+          : null
+      // First click (or re-click): choose the bond source atom.
+      if (from === null || from === index) {
+        state = {
+          ...state,
+          selectedSide: 'A',
+          selectedAtom: index,
+          selectedBond: null,
+        }
+        render()
+        return
+      }
+      const next = bondAtoms(
+        state.builder,
+        from,
+        index,
+        state.builder.bondOrder,
+      )
+      if (next === state.builder) {
+        // Invalid target — keep Bond mode and remember the source.
+        state = {
+          ...state,
+          selectedSide: 'A',
+          selectedAtom: from,
+          selectedBond: null,
+        }
+        render()
+        return
+      }
+      // Keep the ring endpoint selected; stay in Bond mode only if needed.
+      const keepSelected = Math.min(from, index)
+      commitBuilder(
+        { ...next, tool: 'substituent' },
+        {
+          selectedSide: 'A',
+          selectedAtom: Math.min(keepSelected, next.atoms.length - 1),
+          selectedBond: null,
+        },
+      )
+      return
+    }
     if (index !== state.builder.centralAtom) {
       commitBuilder(setActiveCenter(state.builder, index), {
         selectedSide: 'A',

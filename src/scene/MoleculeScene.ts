@@ -151,7 +151,7 @@ export class MoleculeScene {
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.08
     this.controls.minDistance = 2.5
-    this.controls.maxDistance = 18
+    this.controls.maxDistance = 60
     this.controls.target.set(0, 0, 0)
 
     const hemi = new THREE.HemisphereLight(0xf8fffd, 0x9cb8b0, 0.95)
@@ -257,6 +257,12 @@ export class MoleculeScene {
   private draggingAtom: number | null = null
   private draggingInduced: 'A' | 'B' | null = null
   private lastDragClient = { x: 0, y: 0 }
+  /** Coalesce IMF drag commits to one scene rebuild per animation frame. */
+  private inducedCommitRaf: number | null = null
+  /** Live molecule roots in IMF mode; rotated in-place between frame rebuilds. */
+  private readonly molGroups: Partial<Record<'A' | 'B', THREE.Group>> = {}
+  /** Parent for newly created molecule meshes (root, or a mol group in IMF mode). */
+  private attachTarget: THREE.Object3D = this.root
   /** Atom and bond meshes of Molecule A / B that start a 3D drag (Dipole Visualizer only). */
   private readonly inducedHitMeshes: THREE.Mesh[] = []
   /** Bond cylinder meshes clickable in Molecule Builder to cycle bond order. */
@@ -346,30 +352,44 @@ export class MoleculeScene {
     return typeof idx === 'number' ? idx : null
   }
 
+  private scheduleInducedCommit() {
+    if (this.inducedCommitRaf !== null) return
+    this.inducedCommitRaf = requestAnimationFrame(() => {
+      this.inducedCommitRaf = null
+      if (this.draggingInduced) this.commitInducedDrag(this.draggingInduced)
+    })
+  }
+
   private onPointerMove = (event: PointerEvent) => {
-    if (this.draggingInduced && this.onInducedRotate) {
+    if (this.draggingInduced) {
       const dx = event.clientX - this.lastDragClient.x
       const dy = event.clientY - this.lastDragClient.y
       this.lastDragClient = { x: event.clientX, y: event.clientY }
       if (dx === 0 && dy === 0) return
 
-      // Trackball-style rotation about the camera's own axes, so the molecule
-      // follows the cursor no matter how the view is orbited.
-      const k = (0.5 * Math.PI) / 180
+      const group = this.molGroups[this.draggingInduced]
+      if (!group) return
+
+      // Trackball-style rotation about the camera's own axes. Applied immediately
+      // to the molecule group for smooth motion; a once-per-frame commit rebuilds
+      // electron clouds / induction to match the new orientation.
+      const k = (0.38 * Math.PI) / 180
       this.camera.updateMatrixWorld()
       const m = this.camera.matrixWorld
       const right = new THREE.Vector3().setFromMatrixColumn(m, 0).normalize()
       const up = new THREE.Vector3().setFromMatrixColumn(m, 1).normalize()
       const toViewer = new THREE.Vector3().setFromMatrixColumn(m, 2).normalize()
-      const v3 = (v: THREE.Vector3): Vec3 => [v.x, v.y, v.z]
-
-      const rotations = event.shiftKey
-        ? [{ axis: v3(toViewer), angle: -dx * k }]
-        : [
-            { axis: v3(up), angle: dx * k },
-            { axis: v3(right), angle: dy * k },
-          ]
-      this.onInducedRotate(this.draggingInduced, rotations)
+      const q = new THREE.Quaternion()
+      if (event.shiftKey) {
+        q.setFromAxisAngle(toViewer, -dx * k)
+        group.quaternion.premultiply(q)
+      } else {
+        q.setFromAxisAngle(up, dx * k)
+        group.quaternion.premultiply(q)
+        q.setFromAxisAngle(right, dy * k)
+        group.quaternion.premultiply(q)
+      }
+      this.scheduleInducedCommit()
       return
     }
     if (this.draggingAtom !== null && this.onAtomDrag) {
@@ -388,9 +408,26 @@ export class MoleculeScene {
     }
   }
 
+  /** Bake the in-place IMF drag quaternion into orientation state and rebuild clouds. */
+  private commitInducedDrag(side: 'A' | 'B') {
+    const group = this.molGroups[side]
+    if (!group || !this.onInducedRotate) return
+    const q = group.quaternion.clone().normalize()
+    const angle = 2 * Math.acos(Math.min(1, Math.max(-1, q.w)))
+    if (angle < 1e-4) return
+    const s = Math.sqrt(Math.max(0, 1 - q.w * q.w))
+    const axis: Vec3 =
+      s < 1e-6 ? [0, 1, 0] : [q.x / s, q.y / s, q.z / s]
+    this.onInducedRotate(side, [{ axis, angle }])
+  }
+
   private onPointerUp = (event: PointerEvent) => {
     const wasDraggingAtom = this.draggingAtom !== null
-    const wasDraggingInduced = this.draggingInduced !== null
+    const wasDraggingInduced = this.draggingInduced
+    if (this.inducedCommitRaf !== null) {
+      cancelAnimationFrame(this.inducedCommitRaf)
+      this.inducedCommitRaf = null
+    }
     if (wasDraggingAtom || wasDraggingInduced) {
       this.controls.enabled = true
       try {
@@ -402,6 +439,10 @@ export class MoleculeScene {
       this.draggingInduced = null
       this.renderer.domElement.style.cursor =
         this.inducedActive && this.hitInducedMolecule(event) ? 'grab' : ''
+    }
+
+    if (wasDraggingInduced) {
+      this.commitInducedDrag(wasDraggingInduced)
     }
 
     const dx = event.clientX - this.pointerDownClient.x
@@ -480,6 +521,9 @@ export class MoleculeScene {
     this.atomMeshes.length = 0
     this.inducedHitMeshes.length = 0
     this.bondMeshes.length = 0
+    delete this.molGroups.A
+    delete this.molGroups.B
+    this.attachTarget = this.root
   }
 
   update(
@@ -555,6 +599,15 @@ export class MoleculeScene {
     return new THREE.Vector3(w[0], w[1], w[2])
   }
 
+  /**
+   * Molecule-local position (rotation applied, offset omitted) so IMF molecule
+   * groups can sit at `placement.offset` and rotate smoothly while dragging.
+   */
+  private localVec(local: Vec3, placement: WorldPlacement): THREE.Vector3 {
+    const w = rotateLocal(local, placement.rotation)
+    return new THREE.Vector3(w[0] * SCALE, w[1] * SCALE, w[2] * SCALE)
+  }
+
   private drawMolecule(mol: SceneMolecule, state: LabState) {
     const { resolved, placement, charges, cloudShift, polarity, showMeasures, selectable, side } =
       mol
@@ -562,6 +615,25 @@ export class MoleculeScene {
     const representation = state.mode === 'builder' ? 'ballStick' : state.representation
     const chargeColors = atomChargeColors(resolved, charges)
     const clouds = cloudRadii(resolved, charges)
+
+    const useGroup = this.inducedActive && !!side
+    const group = useGroup ? new THREE.Group() : null
+    if (group && side) {
+      group.position.set(
+        placement.offset[0] * SCALE,
+        placement.offset[1] * SCALE,
+        placement.offset[2] * SCALE,
+      )
+      this.molGroups[side] = group
+      this.root.add(group)
+    }
+    const parent: THREE.Object3D = group ?? this.root
+    this.attachTarget = parent
+    const drawPlacement: WorldPlacement = useGroup
+      ? { offset: [0, 0, 0], rotation: placement.rotation }
+      : placement
+    const posOf = (local: Vec3) =>
+      useGroup ? this.localVec(local, placement) : this.worldVec(local, placement)
 
     const atomColorByIndex: number[] = []
     for (const atom of resolved.atoms) {
@@ -590,11 +662,11 @@ export class MoleculeScene {
         emissiveIntensity: selected ? 0.28 : 0,
       })
       const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 36, 28), mat)
-      mesh.position.copy(this.worldVec(atom.position, placement))
+      mesh.position.copy(posOf(atom.position))
       mesh.userData.atomIndex = selectable ? atom.index : -1
       mesh.userData.side = selectable ? side : undefined
       mesh.renderOrder = 10
-      this.root.add(mesh)
+      parent.add(mesh)
       if (selectable) this.atomMeshes.push(mesh)
       if (this.inducedActive && side) {
         mesh.userData.inducedSide = side
@@ -629,8 +701,8 @@ export class MoleculeScene {
     if (representation !== 'spaceFill') {
       for (const bond of resolved.bonds) {
         const bondMeshes = this.addBond(
-          this.worldVec(resolved.atoms[bond.a].position, placement),
-          this.worldVec(resolved.atoms[bond.b].position, placement),
+          posOf(resolved.atoms[bond.a].position),
+          posOf(resolved.atoms[bond.b].position),
           bond.order,
           selectable &&
             selectedSide === side &&
@@ -660,9 +732,9 @@ export class MoleculeScene {
           el.className = 'measure-label'
           el.textContent = `${bond.length.toFixed(2)} Å`
           const obj = new CSS2DObject(el)
-          obj.position.copy(this.worldVec(mid, placement))
+          obj.position.copy(posOf(mid))
           obj.position.y += 0.28
-          this.root.add(obj)
+          parent.add(obj)
         }
       }
     }
@@ -681,16 +753,16 @@ export class MoleculeScene {
             : 'Angles'
         el.textContent = `${prefix}: ${formatAngleList(angleList)}`
         const obj = new CSS2DObject(el)
-        const cp = this.worldVec(resolved.atoms[c].position, placement)
+        const cp = posOf(resolved.atoms[c].position)
         obj.position.set(cp.x, cp.y + 1.1, cp.z)
-        this.root.add(obj)
+        parent.add(obj)
       }
     }
 
     if (overlays.lonePairs) {
       for (const atom of resolved.atoms) {
         if (atom.lonePairs <= 0) continue
-        this.addLonePairs(atom, resolved, representation, placement)
+        this.addLonePairs(atom, resolved, representation, drawPlacement)
       }
     }
 
@@ -699,12 +771,14 @@ export class MoleculeScene {
         resolved,
         clouds,
         state.cloudOpacity,
-        placement,
+        drawPlacement,
         charges,
         cloudShift,
       )
     }
 
+    // Net dipole stays in the scene frame (does not spin with the molecule group).
+    this.attachTarget = this.root
     if (overlays.netDipole && polarity.netMagnitude > 0.2) {
       const isNonpolarDiatomic =
         resolved.atoms.length === 2 &&
@@ -713,13 +787,9 @@ export class MoleculeScene {
         ? midpoint(resolved.atoms[0].position, resolved.atoms[1].position)
         : (resolved.atoms[resolved.def.centralAtom]?.position ?? ([0, 0, 0] as Vec3))
       const origin = this.worldVec(centerLocal, placement)
-      // Net dipole is already expressed in the scene frame and does not follow
-      // the molecule's turn/flip (see inducePolarity), so draw it unrotated.
       const dirWorld = new THREE.Vector3(...polarity.netDipole)
       const dirUnit = dirWorld.clone().normalize()
 
-      // Measure how far the molecule extends along +dirUnit so the arrow always
-      // clears the outer atoms (especially in space-filling mode).
       let maxProj = 0
       for (const atom of resolved.atoms) {
         const info = ELEMENTS[atom.element]
@@ -748,12 +818,12 @@ export class MoleculeScene {
       el.className = 'measure-label net-dipole'
       el.textContent = mol.labelPrefix ? `${mol.labelPrefix} net dipole` : 'Net dipole'
       const obj = new CSS2DObject(el)
-      // Place the label past the arrowhead so it never covers the arrow.
       const labelPos = origin.clone().addScaledVector(dirUnit, arrowLen + 0.35)
       obj.position.copy(labelPos)
       this.root.add(obj)
     }
 
+    this.attachTarget = this.root
   }
 
   /**
@@ -836,7 +906,7 @@ export class MoleculeScene {
       mesh.position.addScaledVector(dir, polarU * size * 0.34)
     }
     mesh.renderOrder = renderOrder
-    this.root.add(mesh)
+    this.attachTarget.add(mesh)
   }
 
   private addSoftPointCloud(
@@ -871,7 +941,7 @@ export class MoleculeScene {
         }),
       )
       points.renderOrder = layer.renderOrder
-      this.root.add(points)
+      this.attachTarget.add(points)
     }
   }
 
@@ -1017,7 +1087,7 @@ export class MoleculeScene {
         .addScaledVector(side, off)
       meshA.quaternion.copy(quat)
       meshA.renderOrder = 10
-      this.root.add(meshA)
+      this.attachTarget.add(meshA)
       meshes.push(meshA)
 
       const geoB = new THREE.CylinderGeometry(radius, radius, halfLen, 18)
@@ -1028,7 +1098,7 @@ export class MoleculeScene {
         .addScaledVector(side, off)
       meshB.quaternion.copy(quat)
       meshB.renderOrder = 10
-      this.root.add(meshB)
+      this.attachTarget.add(meshB)
       meshes.push(meshB)
     }
     return meshes
@@ -1132,7 +1202,7 @@ export class MoleculeScene {
         lobe.renderOrder = 10
         pairGroup.add(lobe)
       }
-      this.root.add(pairGroup)
+      this.attachTarget.add(pairGroup)
     }
   }
 
@@ -1166,7 +1236,7 @@ export class MoleculeScene {
     shaft.position.copy(mid)
     shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
     shaft.renderOrder = 14
-    this.root.add(shaft)
+    this.attachTarget.add(shaft)
 
     const head = new THREE.Mesh(
       new THREE.ConeGeometry(bold ? 0.17 : 0.12, headLen, 16),
@@ -1175,6 +1245,6 @@ export class MoleculeScene {
     head.position.copy(origin).addScaledVector(dir, shaftLen + headLen * 0.5)
     head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
     head.renderOrder = 14
-    this.root.add(head)
+    this.attachTarget.add(head)
   }
 }

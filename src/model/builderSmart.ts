@@ -483,10 +483,357 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   return { ...builder, atoms }
 }
 
+/** Shortest cycle through non-hydrogen atoms, or null if the graph is acyclic. */
+function findShortestHeavyCycle(builder: BuilderState): number[] | null {
+  const heavy = new Set<number>()
+  for (let i = 0; i < builder.atoms.length; i++) {
+    if (builder.atoms[i].element !== 'H') heavy.add(i)
+  }
+  if (heavy.size < 3) return null
+
+  const adj = new Map<number, number[]>()
+  for (const idx of heavy) adj.set(idx, [])
+  const heavyBonds: { a: number; b: number }[] = []
+  for (const b of builder.bonds) {
+    if (!heavy.has(b.a) || !heavy.has(b.b)) continue
+    adj.get(b.a)?.push(b.b)
+    adj.get(b.b)?.push(b.a)
+    heavyBonds.push({ a: b.a, b: b.b })
+  }
+  if (heavyBonds.length < 3) return null
+
+  let best: number[] | null = null
+  for (const edge of heavyBonds) {
+    const prev = new Map<number, number>()
+    const queue = [edge.a]
+    prev.set(edge.a, -1)
+    while (queue.length) {
+      const u = queue.shift()!
+      if (u === edge.b) break
+      for (const v of adj.get(u) ?? []) {
+        if (u === edge.a && v === edge.b) continue
+        if (prev.has(v)) continue
+        prev.set(v, u)
+        queue.push(v)
+      }
+    }
+    if (!prev.has(edge.b)) continue
+    const path: number[] = []
+    for (let cur: number | undefined = edge.b; cur !== undefined && cur >= 0; ) {
+      path.push(cur)
+      const p = prev.get(cur)
+      if (p === undefined || p < 0) break
+      cur = p
+    }
+    path.reverse()
+    if (path[0] !== edge.a || path[path.length - 1] !== edge.b) continue
+    if (path.length < 3) continue
+    if (!best || path.length < best.length) best = path
+  }
+  return best
+}
+
 /**
- * Snap every center in the molecule to its VSEPR geometry in BFS order from
- * `builder.centralAtom`, aligning each child's incoming bond to its parent and
- * applying a staggered / anti-periplanar dihedral twist around the bond axis.
+ * Chair-pucker only saturated 6-rings like cyclohexane (most ring atoms have
+ * two exo substituents, e.g. CH₂). Phenyl/benzene (one H per carbon, or any
+ * multiple bond in the ring) stay planar.
+ */
+function sixRingShouldChairPucker(
+  ring: number[],
+  adj: Map<number, number[]>,
+  bondOrderMap: Map<string, 1 | 2 | 3>,
+): boolean {
+  if (ring.length !== 6) return false
+  const ringSet = new Set(ring)
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i]
+    const b = ring[(i + 1) % ring.length]
+    if ((bondOrderMap.get(`${a}:${b}`) ?? 1) >= 2) return false
+  }
+  let methyleneLike = 0
+  for (const idx of ring) {
+    const exo = (adj.get(idx) ?? []).filter((v) => !ringSet.has(v)).length
+    if (exo >= 2) methyleneLike++
+  }
+  return methyleneLike * 2 >= ring.length
+}
+
+/**
+ * Place ring atoms as a regular n-gon (chair puckering only for saturated
+ * 6-rings), then VSEPR-place non-ring substituents outward from each ring atom.
+ */
+function snapCyclicMoleculeToVsepr(
+  builder: BuilderState,
+  ring: number[],
+  adj: Map<number, number[]>,
+  bondOrderMap: Map<string, 1 | 2 | 3>,
+): BuilderState {
+  const n = ring.length
+  const ringSet = new Set(ring)
+  const positions: Vec3[] = builder.atoms.map((a) => [...a.position] as Vec3)
+  const lonePairDirsByAtom: (Vec3[] | undefined)[] = builder.atoms.map(
+    () => undefined,
+  )
+
+  // Typical edge length along the ring
+  let edgeLen = 0
+  let edgeCount = 0
+  for (let i = 0; i < n; i++) {
+    const a = ring[i]
+    const b = ring[(i + 1) % n]
+    const order = bondOrderMap.get(`${a}:${b}`) ?? 1
+    edgeLen += defaultBondLength(
+      builder.atoms[a].element,
+      builder.atoms[b].element,
+      order,
+    )
+    edgeCount++
+  }
+  edgeLen = edgeCount ? edgeLen / edgeCount : 1.54
+  const radius = edgeLen / (2 * Math.sin(Math.PI / n))
+  const chair = sixRingShouldChairPucker(ring, adj, bondOrderMap)
+
+  for (let i = 0; i < n; i++) {
+    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n
+    const z = chair ? (i % 2 === 0 ? 1 : -1) * edgeLen * 0.22 : 0
+    positions[ring[i]] = [
+      radius * Math.cos(ang),
+      radius * Math.sin(ang),
+      z,
+    ]
+  }
+
+  const placed = new Set<number>(ring)
+  const parentOf = new Map<number, number>()
+  const queue: number[] = [...ring]
+
+  // Seed: place non-ring neighbors of each ring atom with local VSEPR
+  while (queue.length > 0) {
+    const u = queue.shift()!
+    const neighbors = adj.get(u) ?? []
+    const children = neighbors.filter((v) => !placed.has(v))
+    if (!children.length) {
+      // Still assign lone-pair dirs for ring atoms
+      if (ringSet.has(u)) {
+        const lp = builder.atoms[u].lonePairs
+        const sn = neighbors.length + lp
+        const slots = electronDomainSlots(sn, neighbors.length, lp)
+        if (slots?.lonePairDirs.length) {
+          // Orient LPs away from ring centroid in the local frame roughly
+          const centroid: Vec3 = [0, 0, 0]
+          for (const idx of ring) {
+            centroid[0] += positions[idx][0]
+            centroid[1] += positions[idx][1]
+            centroid[2] += positions[idx][2]
+          }
+          centroid[0] /= n
+          centroid[1] /= n
+          centroid[2] /= n
+          const outward = normalize(sub(positions[u], centroid))
+          const ringDirs = neighbors
+            .filter((v) => ringSet.has(v))
+            .map((v) => normalize(sub(positions[v], positions[u])))
+          if (ringDirs.length >= 1) {
+            const rot = rotationFromUnitVectors(
+              slots.ligandDirs[0],
+              ringDirs[0],
+            )
+            lonePairDirsByAtom[u] = slots.lonePairDirs.map((d) =>
+              normalize(rotateVector(d, rot.axis, rot.angle)),
+            )
+            void outward
+          }
+        }
+      }
+      continue
+    }
+
+    const lp = builder.atoms[u].lonePairs
+    const sn = neighbors.length + lp
+    const slots = electronDomainSlots(sn, neighbors.length, lp)
+    if (!slots || slots.ligandDirs.length < neighbors.length) continue
+
+    if (ringSet.has(u)) {
+      // Fix the two (or more) ring neighbor directions, map remaining slots to children
+      const ringNeighbors = neighbors.filter((v) => ringSet.has(v))
+      const fixedDirs = ringNeighbors.map((v) =>
+        normalize(sub(positions[v], positions[u])),
+      )
+      // Rotate canonical slots so the first fixedDirs.length ligand dirs match ring bonds
+      let bestOriented = slots.ligandDirs.map((d) => normalize(d))
+      let bestLps = slots.lonePairDirs.map((d) => normalize(d))
+      let bestCost = Number.POSITIVE_INFINITY
+      for (let start = 0; start < slots.ligandDirs.length; start++) {
+        for (let sign of [1, -1] as const) {
+          const src0 = slots.ligandDirs[start]
+          const tgt0 = fixedDirs[0]
+          if (!tgt0) break
+          const rot = rotationFromUnitVectors(src0, tgt0)
+          let oriented = slots.ligandDirs.map((d) =>
+            normalize(rotateVector(d, rot.axis, rot.angle)),
+          )
+          let orientedLps = slots.lonePairDirs.map((d) =>
+            normalize(rotateVector(d, rot.axis, rot.angle)),
+          )
+          // Optional 180° flip around tgt0 to try matching a second ring neighbor
+          if (fixedDirs.length >= 2 && sign < 0) {
+            oriented = oriented.map((d) =>
+              normalize(rotateVector(d, tgt0, Math.PI)),
+            )
+            orientedLps = orientedLps.map((d) =>
+              normalize(rotateVector(d, tgt0, Math.PI)),
+            )
+          } else if (sign < 0) {
+            continue
+          }
+          let cost = 0
+          for (const fd of fixedDirs) {
+            let bestDot = -1
+            for (const od of oriented) bestDot = Math.max(bestDot, dot(fd, od))
+            cost += 1 - bestDot
+          }
+          if (cost < bestCost) {
+            bestCost = cost
+            bestOriented = oriented
+            bestLps = orientedLps
+          }
+        }
+      }
+
+      // Ligand dirs used by ring neighbors (closest match), remaining go to children
+      const used = new Set<number>()
+      for (const fd of fixedDirs) {
+        let bestI = -1
+        let bestDot = -Infinity
+        for (let i = 0; i < bestOriented.length; i++) {
+          if (used.has(i)) continue
+          const d = dot(fd, bestOriented[i])
+          if (d > bestDot) {
+            bestDot = d
+            bestI = i
+          }
+        }
+        if (bestI >= 0) used.add(bestI)
+      }
+      const freeDirs = bestOriented.filter((_, i) => !used.has(i))
+      children.forEach((child, k) => {
+        const dir = freeDirs[k]
+        if (!dir) return
+        const order = bondOrderMap.get(`${u}:${child}`) ?? 1
+        const len = defaultBondLength(
+          builder.atoms[u].element,
+          builder.atoms[child].element,
+          order,
+        )
+        positions[child] = [
+          positions[u][0] + dir[0] * len,
+          positions[u][1] + dir[1] * len,
+          positions[u][2] + dir[2] * len,
+        ]
+        placed.add(child)
+        parentOf.set(child, u)
+        queue.push(child)
+      })
+      if (bestLps.length) lonePairDirsByAtom[u] = bestLps
+      continue
+    }
+
+    // Non-ring atom: standard parent-aligned VSEPR (same as acyclic snap)
+    const parent = parentOf.get(u)
+    if (parent === undefined) continue
+    const dirToParent = normalize(sub(positions[parent], positions[u]))
+    const rot = rotationFromUnitVectors(slots.ligandDirs[0], dirToParent)
+    let orientedLigands = slots.ligandDirs.map((d) =>
+      normalize(rotateVector(d, rot.axis, rot.angle)),
+    )
+    let orientedLps = slots.lonePairDirs.map((d) =>
+      normalize(rotateVector(d, rot.axis, rot.angle)),
+    )
+
+    const parentNeighbors = (adj.get(parent) ?? []).filter((v) => v !== u)
+    if (parentNeighbors.length > 0 && orientedLigands.length > 1) {
+      const refDelta = sub(positions[parentNeighbors[0]], positions[parent])
+      const proj = (v: Vec3): Vec3 => {
+        const d = dot(v, dirToParent)
+        return [
+          v[0] - dirToParent[0] * d,
+          v[1] - dirToParent[1] * d,
+          v[2] - dirToParent[2] * d,
+        ]
+      }
+      const pRef = proj(refDelta)
+      const pChild = proj(orientedLigands[1])
+      const lenRef = Math.hypot(pRef[0], pRef[1], pRef[2])
+      const lenChild = Math.hypot(pChild[0], pChild[1], pChild[2])
+      if (lenRef > 1e-4 && lenChild > 1e-4) {
+        const uRef: Vec3 = [pRef[0] / lenRef, pRef[1] / lenRef, pRef[2] / lenRef]
+        const uChild: Vec3 = [
+          pChild[0] / lenChild,
+          pChild[1] / lenChild,
+          pChild[2] / lenChild,
+        ]
+        const target: Vec3 = [-uRef[0], -uRef[1], -uRef[2]]
+        const cosA = Math.max(-1, Math.min(1, dot(uChild, target)))
+        const crossVec: Vec3 = [
+          uChild[1] * target[2] - uChild[2] * target[1],
+          uChild[2] * target[0] - uChild[0] * target[2],
+          uChild[0] * target[1] - uChild[1] * target[0],
+        ]
+        const sinA = dot(crossVec, dirToParent)
+        const twist = Math.atan2(sinA, cosA)
+        orientedLigands = orientedLigands.map((d) =>
+          normalize(rotateVector(d, dirToParent, twist)),
+        )
+        orientedLps = orientedLps.map((d) =>
+          normalize(rotateVector(d, dirToParent, twist)),
+        )
+      }
+    }
+
+    children.forEach((child, k) => {
+      const dir = orientedLigands[k + 1]
+      if (!dir) return
+      const order = bondOrderMap.get(`${u}:${child}`) ?? 1
+      const len = defaultBondLength(
+        builder.atoms[u].element,
+        builder.atoms[child].element,
+        order,
+      )
+      positions[child] = [
+        positions[u][0] + dir[0] * len,
+        positions[u][1] + dir[1] * len,
+        positions[u][2] + dir[2] * len,
+      ]
+      placed.add(child)
+      parentOf.set(child, u)
+      queue.push(child)
+    })
+    if (orientedLps.length) lonePairDirsByAtom[u] = orientedLps
+  }
+
+  // Keep the active center at the origin
+  const [ox, oy, oz] = positions[builder.centralAtom] ?? [0, 0, 0]
+  for (let i = 0; i < positions.length; i++) {
+    positions[i] = [
+      positions[i][0] - ox,
+      positions[i][1] - oy,
+      positions[i][2] - oz,
+    ]
+  }
+
+  return {
+    ...builder,
+    atoms: builder.atoms.map((a, i) => ({
+      ...a,
+      position: positions[i],
+      lonePairDirs: lonePairDirsByAtom[i],
+    })),
+  }
+}
+
+/**
+ * Snap every center in the molecule to its VSEPR geometry.
+ * Cyclic frameworks are kept as rings (not opened into a linear BFS tree).
  */
 export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
   if (builder.atoms.length < 2) return builder
@@ -499,6 +846,11 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
     adj.get(b.b)?.push(b.a)
     bondOrderMap.set(`${b.a}:${b.b}`, b.order)
     bondOrderMap.set(`${b.b}:${b.a}`, b.order)
+  }
+
+  const ring = findShortestHeavyCycle(builder)
+  if (ring && ring.length >= 3) {
+    return snapCyclicMoleculeToVsepr(builder, ring, adj, bondOrderMap)
   }
 
   const root = builder.centralAtom
@@ -523,7 +875,6 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
     if (!slots || slots.ligandDirs.length < neighbors.length) continue
 
     if (parent === null) {
-      // Root center: place children along canonical VSEPR ligand directions
       children.forEach((child, k) => {
         const dir = normalize(slots.ligandDirs[k])
         const order = bondOrderMap.get(`${u}:${child}`) ?? 1
@@ -547,7 +898,6 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
       continue
     }
 
-    // Non-root atom: align slot 0 to point toward parent
     const dirToParent = normalize(sub(positions[parent], positions[u]))
     const rot = rotationFromUnitVectors(slots.ligandDirs[0], dirToParent)
     let orientedLigands = slots.ligandDirs.map((d) =>
@@ -557,7 +907,6 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
       normalize(rotateVector(d, rot.axis, rot.angle)),
     )
 
-    // Apply anti-periplanar / staggered dihedral twist around dirToParent
     const parentNeighbors = (adj.get(parent) ?? []).filter((v) => v !== u)
     if (parentNeighbors.length > 0 && orientedLigands.length > 1) {
       const refDelta = sub(positions[parentNeighbors[0]], positions[parent])
@@ -580,7 +929,6 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
           pChild[1] / lenChild,
           pChild[2] / lenChild,
         ]
-        // Target anti (180 deg) from uRef so chains zig-zag and methyls stagger
         const target: Vec3 = [-uRef[0], -uRef[1], -uRef[2]]
         const cosA = Math.max(-1, Math.min(1, dot(uChild, target)))
         const crossVec: Vec3 = [

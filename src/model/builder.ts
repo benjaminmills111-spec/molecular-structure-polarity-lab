@@ -8,7 +8,7 @@ import {
   type ResolvedMolecule,
 } from './geometry'
 
-export type BuilderTool = 'substituent' | 'move' | 'delete'
+export type BuilderTool = 'substituent' | 'bond' | 'move' | 'delete'
 export type BuilderPaletteTarget = 'central' | 'substituent'
 
 export const MAX_STERIC_NUMBER = 6
@@ -43,6 +43,11 @@ export interface BuilderState {
   /** Element selected on the periodic palette */
   paletteElement: string
   bondOrder: 1 | 2 | 3
+  /**
+   * When true, Add selects and recenters on the newly placed atom if it is not
+   * hydrogen. When false, the current selection/center is kept.
+   */
+  autoSelectAdded: boolean
 }
 
 export function createEmptyBuilder(): BuilderState {
@@ -54,6 +59,7 @@ export function createEmptyBuilder(): BuilderState {
     paletteTarget: 'central',
     paletteElement: 'C',
     bondOrder: 1,
+    autoSelectAdded: false,
   }
 }
 
@@ -251,12 +257,377 @@ export function canAddBondToCenter(
   order: 1 | 2 | 3,
 ): boolean {
   if (!builder.atoms.length) return true
-  const c = builder.centralAtom
-  const central = builder.atoms[c]
-  if (!central) return false
+  return canAddBondToAtom(builder, builder.centralAtom, element, order)
+}
+
+/** Whether atom `parent` can accept a new substituent bond of `order`. */
+export function canAddBondToAtom(
+  builder: BuilderState,
+  parent: number,
+  element: string,
+  order: 1 | 2 | 3,
+): boolean {
+  if (parent < 0 || parent >= builder.atoms.length) return false
+  const atom = builder.atoms[parent]
+  if (!atom) return false
   if (order > maxElectronPairs(element)) return false
-  if (centralBondCount(builder) >= MAX_STERIC_NUMBER) return false
-  return atomBondOrderSum(builder, c) + order <= maxElectronPairs(central.element)
+  if (atomBondCount(builder, parent) >= MAX_STERIC_NUMBER) return false
+  return atomBondOrderSum(builder, parent) + order <= maxElectronPairs(atom.element)
+}
+
+/** Strict valence check without stripping hydrogens. */
+function canBondAtomsRaw(
+  builder: BuilderState,
+  a: number,
+  b: number,
+  order: 1 | 2 | 3,
+): boolean {
+  if (a === b) return false
+  if (a < 0 || b < 0 || a >= builder.atoms.length || b >= builder.atoms.length) {
+    return false
+  }
+  if (builder.bonds.some((bond) => (bond.a === a && bond.b === b) || (bond.a === b && bond.b === a))) {
+    return false
+  }
+  const atomA = builder.atoms[a]
+  const atomB = builder.atoms[b]
+  if (!atomA || !atomB) return false
+  if (order > maxElectronPairs(atomA.element) || order > maxElectronPairs(atomB.element)) {
+    return false
+  }
+  if (atomBondCount(builder, a) >= MAX_STERIC_NUMBER) return false
+  if (atomBondCount(builder, b) >= MAX_STERIC_NUMBER) return false
+  if (atomBondOrderSum(builder, a) + order > maxElectronPairs(atomA.element)) return false
+  if (atomBondOrderSum(builder, b) + order > maxElectronPairs(atomB.element)) return false
+  return true
+}
+
+/**
+ * Remove terminal hydrogens from both endpoints (tracking index remaps) until each
+ * can accept a new bond of `order`. Used so rings can still close after Fill H.
+ */
+function prepareBondEndpoints(
+  builder: BuilderState,
+  a: number,
+  b: number,
+  order: 1 | 2 | 3,
+): { state: BuilderState; a: number; b: number } | null {
+  if (a === b) return null
+  if (a < 0 || b < 0 || a >= builder.atoms.length || b >= builder.atoms.length) {
+    return null
+  }
+  if (builder.bonds.some((bond) => (bond.a === a && bond.b === b) || (bond.a === b && bond.b === a))) {
+    return null
+  }
+
+  let state = builder
+  let ia = a
+  let ib = b
+
+  const stripOne = (which: 'a' | 'b') => {
+    let i = which === 'a' ? ia : ib
+    while (
+      i < state.atoms.length &&
+      (atomBondOrderSum(state, i) + order > maxElectronPairs(state.atoms[i].element) ||
+        atomBondCount(state, i) >= MAX_STERIC_NUMBER)
+    ) {
+      const hBond = state.bonds.find((bond) => {
+        if (bond.a !== i && bond.b !== i) return false
+        const other = bond.a === i ? bond.b : bond.a
+        return state.atoms[other]?.element === 'H' && atomBondCount(state, other) === 1
+      })
+      if (!hBond) break
+      const hIdx = hBond.a === i ? hBond.b : hBond.a
+      const after = removeAtom(state, hIdx)
+      if (after === state) break
+      if (hIdx < ia) ia -= 1
+      if (hIdx < ib) ib -= 1
+      if (hIdx < i) i -= 1
+      state = after
+      if (which === 'a') ia = i
+      else ib = i
+    }
+    if (which === 'a') ia = i
+    else ib = i
+  }
+
+  if (ia >= ib) {
+    stripOne('a')
+    stripOne('b')
+  } else {
+    stripOne('b')
+    stripOne('a')
+  }
+
+  if (!canBondAtomsRaw(state, ia, ib, order)) return null
+  return { state, a: ia, b: ib }
+}
+
+/** Whether a new bond of `order` can connect two existing atoms (after stripping spare H). */
+export function canBondAtoms(
+  builder: BuilderState,
+  a: number,
+  b: number,
+  order: 1 | 2 | 3 = builder.bondOrder,
+): boolean {
+  return prepareBondEndpoints(builder, a, b, order) !== null
+}
+
+/** Shortest path from `start` to `end` that does not use the direct edge start–end. */
+function findCyclePath(
+  builder: BuilderState,
+  start: number,
+  end: number,
+): number[] | null {
+  const adj = new Map<number, number[]>()
+  for (let i = 0; i < builder.atoms.length; i++) adj.set(i, [])
+  for (const bond of builder.bonds) {
+    if (
+      (bond.a === start && bond.b === end) ||
+      (bond.a === end && bond.b === start)
+    ) {
+      continue
+    }
+    adj.get(bond.a)?.push(bond.b)
+    adj.get(bond.b)?.push(bond.a)
+  }
+  const prev = new Map<number, number>()
+  const queue = [start]
+  prev.set(start, -1)
+  while (queue.length) {
+    const u = queue.shift()!
+    if (u === end) break
+    for (const v of adj.get(u) ?? []) {
+      if (prev.has(v)) continue
+      prev.set(v, u)
+      queue.push(v)
+    }
+  }
+  if (!prev.has(end)) return null
+  const path: number[] = []
+  for (let cur: number | undefined = end; cur !== undefined && cur >= 0; ) {
+    path.push(cur)
+    const p = prev.get(cur)
+    if (p === undefined || p < 0) break
+    cur = p
+  }
+  path.reverse()
+  return path[0] === start && path[path.length - 1] === end ? path : null
+}
+
+function bondOrderBetween(
+  builder: BuilderState,
+  a: number,
+  b: number,
+): 1 | 2 | 3 {
+  const bond = builder.bonds.find(
+    (x) => (x.a === a && x.b === b) || (x.a === b && x.b === a),
+  )
+  return bond?.order ?? 1
+}
+
+/**
+ * True when a newly closed cycle is badly distorted (stretched closing bond,
+ * uneven edges, collapsed/flat angles, or near-overlapping non-neighbors).
+ */
+function cycleLooksWeird(builder: BuilderState, path: number[]): boolean {
+  const n = path.length
+  if (n < 3) return false
+
+  const edge = (i: number, j: number) => {
+    const a = path[i]
+    const b = path[j]
+    return {
+      a,
+      b,
+      len: distance(builder.atoms[a].position, builder.atoms[b].position),
+      expected: defaultBondLength(
+        builder.atoms[a].element,
+        builder.atoms[b].element,
+        bondOrderBetween(builder, a, b),
+      ),
+    }
+  }
+
+  const edges = []
+  for (let i = 0; i < n - 1; i++) edges.push(edge(i, i + 1))
+  edges.push(edge(n - 1, 0))
+
+  let minLen = Infinity
+  let maxLen = 0
+  for (const e of edges) {
+    if (e.len < minLen) minLen = e.len
+    if (e.len > maxLen) maxLen = e.len
+    // Closing or chain edge far from a typical bond length
+    if (e.len > e.expected * 1.55 || e.len < e.expected * 0.55) return true
+  }
+  // Highly uneven ring edges (folded chain / stretched close)
+  if (minLen > 1e-6 && maxLen / minLen > 1.75) return true
+
+  // Interior angles far from the regular n-gon ideal
+  const ideal = ((n - 2) * Math.PI) / n
+  for (let i = 0; i < n; i++) {
+    const prev = path[(i - 1 + n) % n]
+    const cur = path[i]
+    const next = path[(i + 1) % n]
+    const p0 = builder.atoms[prev].position
+    const p1 = builder.atoms[cur].position
+    const p2 = builder.atoms[next].position
+    const u: Vec3 = [p0[0] - p1[0], p0[1] - p1[1], p0[2] - p1[2]]
+    const v: Vec3 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]]
+    const nu = Math.hypot(u[0], u[1], u[2]) || 1
+    const nv = Math.hypot(v[0], v[1], v[2]) || 1
+    const cos = Math.max(
+      -1,
+      Math.min(1, (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (nu * nv)),
+    )
+    const ang = Math.acos(cos)
+    if (Math.abs(ang - ideal) > 0.55) return true // ~31.5°
+  }
+
+  // Non-adjacent ring atoms nearly on top of each other (crossed / collapsed)
+  const avgEdge =
+    edges.reduce((s, e) => s + e.len, 0) / Math.max(1, edges.length)
+  const collapse = avgEdge * 0.55
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue // adjacent via closing edge
+      const d = distance(
+        builder.atoms[path[i]].position,
+        builder.atoms[path[j]].position,
+      )
+      if (d < collapse) return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * Lay a newly closed cycle out as a regular polygon and drag side-chains with
+ * their attachments so rings like cyclohexane stay readable.
+ */
+function reshapeClosedCycle(
+  builder: BuilderState,
+  a: number,
+  b: number,
+  order: 1 | 2 | 3,
+): BuilderState {
+  const path = findCyclePath(builder, a, b)
+  if (!path || path.length < 3) return builder
+
+  const n = path.length
+  const edgeLen = defaultBondLength(
+    builder.atoms[a].element,
+    builder.atoms[b].element,
+    order,
+  )
+  const radius = edgeLen / (2 * Math.sin(Math.PI / n))
+  let cx = 0
+  let cy = 0
+  let cz = 0
+  for (const idx of path) {
+    const p = builder.atoms[idx].position
+    cx += p[0]
+    cy += p[1]
+    cz += p[2]
+  }
+  cx /= n
+  cy /= n
+  cz /= n
+
+  const oldPos = builder.atoms.map((atom) => [...atom.position] as Vec3)
+  const newPos = oldPos.map((p) => [...p] as Vec3)
+  for (let i = 0; i < n; i++) {
+    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n
+    newPos[path[i]] = [
+      cx + radius * Math.cos(ang),
+      cy + radius * Math.sin(ang),
+      cz,
+    ]
+  }
+
+  const cycleSet = new Set(path)
+  const adj = new Map<number, number[]>()
+  for (let i = 0; i < builder.atoms.length; i++) adj.set(i, [])
+  for (const bond of builder.bonds) {
+    adj.get(bond.a)?.push(bond.b)
+    adj.get(bond.b)?.push(bond.a)
+  }
+
+  const parent = new Map<number, number>()
+  const queue = [...path]
+  const visited = new Set(path)
+  while (queue.length) {
+    const u = queue.shift()!
+    for (const v of adj.get(u) ?? []) {
+      if (visited.has(v)) continue
+      visited.add(v)
+      parent.set(v, u)
+      queue.push(v)
+    }
+  }
+  for (const [child, par] of parent) {
+    const ox = oldPos[child][0] - oldPos[par][0]
+    const oy = oldPos[child][1] - oldPos[par][1]
+    const oz = oldPos[child][2] - oldPos[par][2]
+    newPos[child] = [
+      newPos[par][0] + ox,
+      newPos[par][1] + oy,
+      newPos[par][2] + oz,
+    ]
+  }
+
+  // Keep the active center at the origin if it lies on the ring.
+  if (cycleSet.has(builder.centralAtom)) {
+    const [ox, oy, oz] = newPos[builder.centralAtom]
+    for (let i = 0; i < newPos.length; i++) {
+      newPos[i] = [
+        newPos[i][0] - ox,
+        newPos[i][1] - oy,
+        newPos[i][2] - oz,
+      ]
+    }
+  }
+
+  return {
+    ...builder,
+    atoms: builder.atoms.map((atom, i) => ({
+      ...atom,
+      position: newPos[i],
+      lonePairDirs: undefined,
+    })),
+  }
+}
+
+/** Add a bond between two existing atoms (ring closure / cross-link). */
+export function bondAtoms(
+  builder: BuilderState,
+  a: number,
+  b: number,
+  order: 1 | 2 | 3 = builder.bondOrder,
+): BuilderState {
+  const prepared = prepareBondEndpoints(builder, a, b, order)
+  if (!prepared) return builder
+
+  let next: BuilderState = {
+    ...prepared.state,
+    bonds: [
+      ...prepared.state.bonds,
+      { a: prepared.a, b: prepared.b, order },
+    ],
+    atoms: prepared.state.atoms.map((atom, i) =>
+      i === prepared.a || i === prepared.b
+        ? { ...atom, lonePairDirs: undefined }
+        : atom,
+    ),
+  }
+  // Only tidy when closing a cycle leaves a clearly distorted shape.
+  const path = findCyclePath(next, prepared.a, prepared.b)
+  if (path && path.length >= 3 && cycleLooksWeird(next, path)) {
+    next = reshapeClosedCycle(next, prepared.a, prepared.b, order)
+  }
+  return syncAutoLonePairs(next)
 }
 
 /** Full-octet default lone pairs for atom `index`: 4 minus bond order sum for octet atoms. */
@@ -332,7 +703,6 @@ export function setCentralAtom(
       atoms: [{ element, position: [0, 0, 0], lonePairs: 0 }],
       bonds: [],
       centralAtom: 0,
-      paletteElement: 'H',
       paletteTarget: 'substituent',
       tool: 'substituent',
     })
@@ -438,17 +808,19 @@ function defaultSubstituentPos(
   ]
 }
 
-/** Add a substituent bonded directly to the active central atom. */
+/** Add a substituent bonded to `parentIndex` (defaults to the active central atom). */
 export function addSubstituent(
   builder: BuilderState,
   element: string,
   position?: Vec3,
+  parentIndex = builder.centralAtom,
 ): BuilderState {
   if (!builder.atoms.length) return builder
-  const c = builder.centralAtom
+  const c = parentIndex
+  if (c < 0 || c >= builder.atoms.length) return builder
   const central = builder.atoms[c]
   const order = builder.bondOrder
-  if (!canAddBondToCenter(builder, element, order)) return builder
+  if (!canAddBondToAtom(builder, c, element, order)) return builder
   let pos: Vec3
   if (position) {
     const dx = position[0] - central.position[0]
