@@ -26,13 +26,16 @@ export interface MoleculeOrientation {
 }
 
 export interface LabState {
+  /** Molecule shown in Geometry / Bonds / Polarity / Explore */
   moleculeId: string
   mode: LabMode
   representation: Representation
   overlays: OverlayState
   /** Electron-cloud visibility: 0 = hidden, 1 = fully visible */
   cloudOpacity: number
-  /** Second molecule catalog id (Induced Dipole mode) */
+  /** Molecule A in IMF mode (independent of visualizer `moleculeId`) */
+  inducedMoleculeAId: string
+  /** Molecule B in IMF mode */
   moleculeBId: string
   /** Center-to-center separation in Å */
   separation: number

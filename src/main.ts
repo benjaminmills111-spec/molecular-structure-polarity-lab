@@ -9,8 +9,8 @@ import {
   createEmptyBuilder,
   fillHydrogens,
   removeAtom,
+  replaceAtom,
   resolveBuilder,
-  setAtomLonePairs,
   setActiveCenter,
   setBondOrder,
   setCentralAtom,
@@ -94,6 +94,7 @@ function createState(): LabState {
     representation: 'ballStick',
     overlays: overlaysForMode(mode),
     cloudOpacity: cloudOpacityForMode(mode, 0),
+    inducedMoleculeAId: moleculeId,
     moleculeBId: moleculeId === 'h2o' ? 'hf' : 'h2o',
     separation: 5.5,
     orientationA: { ...DEFAULT_ORIENTATION },
@@ -218,9 +219,11 @@ function buildScenePack() {
     }
   }
 
-  const defA = molecule(state.moleculeId)
-  const resolvedA = resolveMolecule(defA, state, getEn)
   const induced = isInducedMode(state.mode)
+  const defA = molecule(
+    induced ? state.inducedMoleculeAId : state.moleculeId,
+  )
+  const resolvedA = resolveMolecule(defA, state, getEn)
 
   if (!induced) {
     const polarity = computePolarity(resolvedA)
@@ -415,6 +418,17 @@ function setMode(mode: LabMode) {
 
 const refreshUi = bindControls(app, {
   onMolecule(id) {
+    if (isInducedMode(state.mode)) {
+      state = {
+        ...state,
+        inducedMoleculeAId: id,
+        selectedSide: null,
+        selectedAtom: null,
+        selectedBond: null,
+      }
+      render()
+      return
+    }
     state = {
       ...state,
       moleculeId: id,
@@ -542,9 +556,15 @@ const refreshUi = bindControls(app, {
     })
   },
   onBuilderAutoSelectAdded(enabled) {
+    // Resync selection to the active center so the next Add grows from there,
+    // not from a previously placed (unselected) substituent.
+    const hasAtoms = state.builder.atoms.length > 0
     state = {
       ...state,
       builder: { ...state.builder, autoSelectAdded: enabled },
+      selectedSide: hasAtoms ? 'A' : state.selectedSide,
+      selectedAtom: hasAtoms ? state.builder.centralAtom : state.selectedAtom,
+      selectedBond: hasAtoms ? null : state.selectedBond,
     }
     render()
   },
@@ -561,41 +581,35 @@ const refreshUi = bindControls(app, {
       )
       return
     }
-    const parent =
-      state.selectedSide === 'A' &&
-      state.selectedAtom !== null &&
-      state.selectedAtom < state.builder.atoms.length
-        ? state.selectedAtom
-        : state.builder.centralAtom
+    // Always grow from the active central atom. Clicking an atom promotes it
+    // to center; do not attach to a stale selection that is not the center.
+    const parent = state.builder.centralAtom
     const element = state.builder.paletteElement
     const next = addSubstituent(state.builder, element, undefined, parent)
     if (next === state.builder) return
     const newIndex = next.atoms.length - 1
     const follow =
       state.builder.autoSelectAdded && element !== 'H' && newIndex >= 0
-    const focused = follow
-      ? setActiveCenter({ ...next, tool: 'substituent' }, newIndex)
-      : { ...next, tool: 'substituent' }
-    commitBuilder(focused, {
-      selectedSide: 'A',
-      selectedAtom: follow ? newIndex : parent,
-      selectedBond: null,
-    })
-  },
-  onBuilderLonePairs(count) {
-    const targetIndex =
-      state.selectedSide === 'A' &&
-      state.selectedAtom !== null &&
-      state.selectedAtom < state.builder.atoms.length
-        ? state.selectedAtom
-        : 0
-    const next = setAtomLonePairs(state.builder, targetIndex, count)
-    if (next === state.builder) return
-    commitBuilder(next, {
-      selectedSide: 'A',
-      selectedAtom: targetIndex,
-      selectedBond: null,
-    })
+    if (follow) {
+      const focused = setActiveCenter(
+        { ...next, tool: 'substituent' },
+        newIndex,
+      )
+      commitBuilder(focused, {
+        selectedSide: 'A',
+        selectedAtom: newIndex,
+        selectedBond: null,
+      })
+      return
+    }
+    commitBuilder(
+      { ...next, tool: 'substituent' },
+      {
+        selectedSide: 'A',
+        selectedAtom: parent,
+        selectedBond: null,
+      },
+    )
   },
   onBuilderBondOrder(order) {
     state = {
@@ -608,6 +622,26 @@ const refreshUi = bindControls(app, {
     const next = fillHydrogens(state.builder)
     if (next === state.builder) return
     commitBuilder(next)
+  },
+  onBuilderReplaceSelected() {
+    if (!state.builder.atoms.length) return
+    const targetIndex =
+      state.selectedSide === 'A' &&
+      state.selectedAtom !== null &&
+      state.selectedAtom < state.builder.atoms.length
+        ? state.selectedAtom
+        : state.builder.centralAtom
+    const next = replaceAtom(
+      state.builder,
+      targetIndex,
+      state.builder.paletteElement,
+    )
+    if (next === state.builder) return
+    commitBuilder(next, {
+      selectedSide: 'A',
+      selectedAtom: targetIndex,
+      selectedBond: null,
+    })
   },
   onBuilderDeleteSelected() {
     if (!state.builder.atoms.length) return
@@ -671,13 +705,14 @@ const refreshUi = bindControls(app, {
     if (!state.builder.atoms.length) return
     const custom = builderToStudyDef(state.builder)
     const other =
-      state.moleculeBId === 'custom' || state.moleculeBId === state.moleculeId
+      state.moleculeBId === 'custom' ||
+      state.moleculeBId === state.inducedMoleculeAId
         ? 'h2o'
         : state.moleculeBId
     state = {
       ...state,
       customMolecule: custom,
-      moleculeId: 'custom',
+      inducedMoleculeAId: 'custom',
       moleculeBId: other === 'custom' ? 'hf' : other,
     }
     setMode('induced')
@@ -751,7 +786,13 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
     return
   }
 
-  const def = molecule(side === 'B' ? state.moleculeBId : state.moleculeId)
+  const def = molecule(
+    side === 'B'
+      ? state.moleculeBId
+      : isInducedMode(state.mode)
+        ? state.inducedMoleculeAId
+        : state.moleculeId,
+  )
   const bond = def.bonds.findIndex((b) => b.a === index || b.b === index)
   state = {
     ...state,
@@ -767,6 +808,8 @@ scene.onAtomClick = (side, index) => {
 }
 
 scene.onAtomDeselect = () => {
+  // Keep the first Bond-tool pick so empty-space clicks don't cancel it
+  if (isBuilderMode(state.mode) && state.builder.tool === 'bond') return
   state = {
     ...state,
     selectedSide: null,

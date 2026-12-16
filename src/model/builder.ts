@@ -7,6 +7,12 @@ import {
   type ResolvedBond,
   type ResolvedMolecule,
 } from './geometry'
+import {
+  cycleKey,
+  findAllHeavyRings,
+  placeAllHeavyRings,
+  ringAtomSet,
+} from './rings'
 
 export type BuilderTool = 'substituent' | 'bond' | 'move' | 'delete'
 export type BuilderPaletteTarget = 'central' | 'substituent'
@@ -504,8 +510,8 @@ function cycleLooksWeird(builder: BuilderState, path: number[]): boolean {
 }
 
 /**
- * Lay a newly closed cycle out as a regular polygon and drag side-chains with
- * their attachments so rings like cyclohexane stay readable.
+ * Lay closed cycle(s) out as regular polygons (fused / multi-ring aware) and
+ * drag side-chains with their attachments so rings stay readable.
  */
 function reshapeClosedCycle(
   builder: BuilderState,
@@ -516,38 +522,17 @@ function reshapeClosedCycle(
   const path = findCyclePath(builder, a, b)
   if (!path || path.length < 3) return builder
 
-  const n = path.length
-  const edgeLen = defaultBondLength(
-    builder.atoms[a].element,
-    builder.atoms[b].element,
-    order,
-  )
-  const radius = edgeLen / (2 * Math.sin(Math.PI / n))
-  let cx = 0
-  let cy = 0
-  let cz = 0
-  for (const idx of path) {
-    const p = builder.atoms[idx].position
-    cx += p[0]
-    cy += p[1]
-    cz += p[2]
-  }
-  cx /= n
-  cy /= n
-  cz /= n
-
-  const oldPos = builder.atoms.map((atom) => [...atom.position] as Vec3)
-  const newPos = oldPos.map((p) => [...p] as Vec3)
-  for (let i = 0; i < n; i++) {
-    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n
-    newPos[path[i]] = [
-      cx + radius * Math.cos(ang),
-      cy + radius * Math.sin(ang),
-      cz,
-    ]
+  const rings = findAllHeavyRings(builder.atoms, builder.bonds)
+  const prefer =
+    rings.find((r) => cycleKey(r) === cycleKey(path)) ?? path
+  const layoutRings =
+    rings.length > 0
+      ? rings
+      : [path.filter((i) => builder.atoms[i]?.element !== 'H')]
+  if (layoutRings.length === 0 || (layoutRings[0]?.length ?? 0) < 3) {
+    return builder
   }
 
-  const cycleSet = new Set(path)
   const adj = new Map<number, number[]>()
   for (let i = 0; i < builder.atoms.length; i++) adj.set(i, [])
   for (const bond of builder.bonds) {
@@ -555,9 +540,43 @@ function reshapeClosedCycle(
     adj.get(bond.b)?.push(bond.a)
   }
 
+  const ringPos = placeAllHeavyRings(
+    layoutRings,
+    (ia, ib) => {
+      if (
+        (ia === a && ib === b) ||
+        (ia === b && ib === a)
+      ) {
+        return defaultBondLength(
+          builder.atoms[a].element,
+          builder.atoms[b].element,
+          order,
+        )
+      }
+      return defaultBondLength(
+        builder.atoms[ia].element,
+        builder.atoms[ib].element,
+        bondOrderBetween(builder, ia, ib),
+      )
+    },
+    { preferRing: prefer, adj },
+  )
+
+  const oldPos = builder.atoms.map((atom) => [...atom.position] as Vec3)
+  const newPos = oldPos.map((p) => [...p] as Vec3)
+  for (const [idx, p] of ringPos) {
+    newPos[idx] = [...p] as Vec3
+  }
+
+  const framework = ringAtomSet(layoutRings)
+  // If detection missed H-only path atoms, still include the closed path heavies
+  for (const idx of path) {
+    if (builder.atoms[idx]?.element !== 'H') framework.add(idx)
+  }
+
   const parent = new Map<number, number>()
-  const queue = [...path]
-  const visited = new Set(path)
+  const queue = [...framework]
+  const visited = new Set(framework)
   while (queue.length) {
     const u = queue.shift()!
     for (const v of adj.get(u) ?? []) {
@@ -578,8 +597,8 @@ function reshapeClosedCycle(
     ]
   }
 
-  // Keep the active center at the origin if it lies on the ring.
-  if (cycleSet.has(builder.centralAtom)) {
+  // Keep the active center at the origin if it lies on a ring.
+  if (framework.has(builder.centralAtom)) {
     const [ox, oy, oz] = newPos[builder.centralAtom]
     for (let i = 0; i < newPos.length; i++) {
       newPos[i] = [
@@ -707,9 +726,37 @@ export function setCentralAtom(
       tool: 'substituent',
     })
   }
-  const c = builder.centralAtom
+  return replaceAtom(builder, builder.centralAtom, element)
+}
+
+/** Whether atom `index` can be changed to `element` with its current bonds. */
+export function canReplaceAtom(
+  builder: BuilderState,
+  index: number,
+  element: string,
+): boolean {
+  if (index < 0 || index >= builder.atoms.length) return false
+  if (!ELEMENTS[element]) return false
+  const atom = builder.atoms[index]
+  if (!atom || atom.element === element) return false
+  const bonds = atomBondCount(builder, index)
+  const orderSum = atomBondOrderSum(builder, index)
+  if (bonds > MAX_STERIC_NUMBER) return false
+  if (orderSum > maxElectronPairs(element)) return false
+  // Period-1 atoms (H/He) can have at most one single bond
+  if (ELEMENTS[element]?.period === 1 && (bonds > 1 || orderSum > 1)) return false
+  return true
+}
+
+/** Change an existing atom's element; keeps position and bonds. */
+export function replaceAtom(
+  builder: BuilderState,
+  index: number,
+  element: string,
+): BuilderState {
+  if (!canReplaceAtom(builder, index, element)) return builder
   const atoms = builder.atoms.map((a, i) =>
-    i === c
+    i === index
       ? { ...a, element, manualLonePairs: false, lonePairDirs: undefined }
       : a,
   )
@@ -921,39 +968,72 @@ export function moveAtom(
   return { ...builder, atoms }
 }
 
-/** Remove an atom; if removing the active center, promote a remaining neighbor and re-center. */
+/**
+ * Remove an atom and any substituents that would become a separate disconnected
+ * fragment — the builder always stays one connected species.
+ */
 export function removeAtom(builder: BuilderState, index: number): BuilderState {
   if (index < 0 || index >= builder.atoms.length) return builder
   if (builder.atoms.length <= 1) {
     return createEmptyBuilder()
   }
 
-  let nextCenter = builder.centralAtom
-  if (index === builder.centralAtom) {
+  // Fragment to keep: walk from the surviving center without crossing `index`.
+  let keepRoot = builder.centralAtom
+  if (index === keepRoot) {
     const neighborBond = builder.bonds.find((b) => b.a === index || b.b === index)
-    const rawNext = neighborBond
-      ? neighborBond.a === index
-        ? neighborBond.b
-        : neighborBond.a
-      : index === 0
-        ? 1
-        : 0
-    nextCenter = rawNext > index ? rawNext - 1 : rawNext
-  } else if (index < builder.centralAtom) {
-    nextCenter = builder.centralAtom - 1
+    if (!neighborBond) {
+      // Isolated center with other atoms somehow present — clear to empty-ish
+      keepRoot = index === 0 ? 1 : 0
+    } else {
+      keepRoot = neighborBond.a === index ? neighborBond.b : neighborBond.a
+    }
   }
 
-  let atoms = builder.atoms.filter((_, i) => i !== index)
+  const adj = new Map<number, number[]>()
+  for (let i = 0; i < builder.atoms.length; i++) adj.set(i, [])
+  for (const b of builder.bonds) {
+    adj.get(b.a)?.push(b.b)
+    adj.get(b.b)?.push(b.a)
+  }
+
+  const keep = new Set<number>()
+  const queue = [keepRoot]
+  keep.add(keepRoot)
+  while (queue.length) {
+    const u = queue.shift()!
+    for (const v of adj.get(u) ?? []) {
+      if (v === index || keep.has(v)) continue
+      keep.add(v)
+      queue.push(v)
+    }
+  }
+
+  if (keep.size === 0) return createEmptyBuilder()
+
+  const keptOld = [...keep].sort((a, b) => a - b)
+  const remap = new Map<number, number>()
+  keptOld.forEach((oldIdx, newIdx) => remap.set(oldIdx, newIdx))
+
+  let atoms: BuilderAtom[] = keptOld.map((oldIdx) => {
+    const src = builder.atoms[oldIdx]
+    return {
+      ...src,
+      position: [...src.position] as Vec3,
+      lonePairDirs: src.lonePairDirs?.map((d) => [...d] as Vec3),
+    }
+  })
   const bonds = builder.bonds
-    .filter((b) => b.a !== index && b.b !== index)
+    .filter((b) => keep.has(b.a) && keep.has(b.b))
     .map((b) => ({
       ...b,
-      a: b.a > index ? b.a - 1 : b.a,
-      b: b.b > index ? b.b - 1 : b.b,
+      a: remap.get(b.a)!,
+      b: remap.get(b.b)!,
     }))
 
-  // Re-center if the active center changed
-  if (index === builder.centralAtom && atoms[nextCenter]) {
+  const nextCenter = remap.get(keepRoot) ?? 0
+  const deletedWasCenter = index === builder.centralAtom
+  if (deletedWasCenter && atoms[nextCenter]) {
     const [ox, oy, oz] = atoms[nextCenter].position
     atoms = atoms.map((a) => ({
       ...a,

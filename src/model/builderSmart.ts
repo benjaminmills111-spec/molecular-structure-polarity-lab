@@ -5,6 +5,11 @@ import {
   type BuilderBond,
   type BuilderState,
 } from './builder'
+import {
+  findAllHeavyRings,
+  placeAllHeavyRings,
+  ringAtomSet,
+} from './rings'
 
 export function cloneBuilder(builder: BuilderState): BuilderState {
   return {
@@ -39,6 +44,31 @@ function ligandsOfCentral(bonds: BuilderBond[], center: number): number[] {
   return [...new Set(ids)]
 }
 
+/** Atom with the most bonds (prefer non-H, then higher bond-order sum on ties). */
+export function highestConnectivityAtom(builder: BuilderState): number {
+  if (!builder.atoms.length) return 0
+  let best = 0
+  let bestScore = -1
+  for (let i = 0; i < builder.atoms.length; i++) {
+    let bonds = 0
+    let orderSum = 0
+    for (const b of builder.bonds) {
+      if (b.a === i || b.b === i) {
+        bonds += 1
+        orderSum += b.order
+      }
+    }
+    const nonH = builder.atoms[i].element !== 'H' ? 1 : 0
+    const isCurrent = i === builder.centralAtom ? 1 : 0
+    const score = bonds * 1_000 + orderSum * 100 + nonH * 10 + isCurrent
+    if (score > bestScore) {
+      bestScore = score
+      best = i
+    }
+  }
+  return best
+}
+
 /** Collect all atoms in the connected branch rooted at `start` without crossing `blocked`. */
 function collectSubtree(
   bonds: BuilderBond[],
@@ -62,9 +92,12 @@ function collectSubtree(
   return out
 }
 
-export function suggestVsepr(builder: BuilderState): VseprSuggestion | null {
+export function suggestVsepr(
+  builder: BuilderState,
+  centerIndex = builder.centralAtom,
+): VseprSuggestion | null {
   if (!builder.atoms.length) return null
-  const c = builder.centralAtom
+  const c = centerIndex
   const centerAtom = builder.atoms[c]
   if (!centerAtom) return null
   const ligands = ligandsOfCentral(builder.bonds, c)
@@ -167,7 +200,7 @@ export function suggestVsepr(builder: BuilderState): VseprSuggestion | null {
   }
 
   return {
-    central: 0,
+    central: c,
     stericNumber,
     bondedAtoms,
     lonePairs,
@@ -483,68 +516,25 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   return { ...builder, atoms }
 }
 
-/** Shortest cycle through non-hydrogen atoms, or null if the graph is acyclic. */
-function findShortestHeavyCycle(builder: BuilderState): number[] | null {
-  const heavy = new Set<number>()
-  for (let i = 0; i < builder.atoms.length; i++) {
-    if (builder.atoms[i].element !== 'H') heavy.add(i)
-  }
-  if (heavy.size < 3) return null
-
-  const adj = new Map<number, number[]>()
-  for (const idx of heavy) adj.set(idx, [])
-  const heavyBonds: { a: number; b: number }[] = []
-  for (const b of builder.bonds) {
-    if (!heavy.has(b.a) || !heavy.has(b.b)) continue
-    adj.get(b.a)?.push(b.b)
-    adj.get(b.b)?.push(b.a)
-    heavyBonds.push({ a: b.a, b: b.b })
-  }
-  if (heavyBonds.length < 3) return null
-
-  let best: number[] | null = null
-  for (const edge of heavyBonds) {
-    const prev = new Map<number, number>()
-    const queue = [edge.a]
-    prev.set(edge.a, -1)
-    while (queue.length) {
-      const u = queue.shift()!
-      if (u === edge.b) break
-      for (const v of adj.get(u) ?? []) {
-        if (u === edge.a && v === edge.b) continue
-        if (prev.has(v)) continue
-        prev.set(v, u)
-        queue.push(v)
-      }
-    }
-    if (!prev.has(edge.b)) continue
-    const path: number[] = []
-    for (let cur: number | undefined = edge.b; cur !== undefined && cur >= 0; ) {
-      path.push(cur)
-      const p = prev.get(cur)
-      if (p === undefined || p < 0) break
-      cur = p
-    }
-    path.reverse()
-    if (path[0] !== edge.a || path[path.length - 1] !== edge.b) continue
-    if (path.length < 3) continue
-    if (!best || path.length < best.length) best = path
-  }
-  return best
-}
-
 /**
  * Chair-pucker only saturated 6-rings like cyclohexane (most ring atoms have
  * two exo substituents, e.g. CH₂). Phenyl/benzene (one H per carbon, or any
- * multiple bond in the ring) stay planar.
+ * multiple bond in the ring) stay planar. Fused ring atoms (shared with another
+ * ring) also stay planar so polycycles remain readable.
  */
 function sixRingShouldChairPucker(
   ring: number[],
+  rings: number[][],
   adj: Map<number, number[]>,
   bondOrderMap: Map<string, 1 | 2 | 3>,
 ): boolean {
   if (ring.length !== 6) return false
   const ringSet = new Set(ring)
+  // Skip chair when this ring shares atoms with another ring (fused/spiro)
+  for (const other of rings) {
+    if (other === ring) continue
+    if (other.some((idx) => ringSet.has(idx))) return false
+  }
   for (let i = 0; i < ring.length; i++) {
     const a = ring[i]
     const b = ring[(i + 1) % ring.length]
@@ -559,53 +549,42 @@ function sixRingShouldChairPucker(
 }
 
 /**
- * Place ring atoms as a regular n-gon (chair puckering only for saturated
- * 6-rings), then VSEPR-place non-ring substituents outward from each ring atom.
+ * Place all heavy rings (fused / spiro / separate), then VSEPR-place non-ring
+ * substituents outward from the polycyclic framework.
  */
 function snapCyclicMoleculeToVsepr(
   builder: BuilderState,
-  ring: number[],
+  rings: number[][],
   adj: Map<number, number[]>,
   bondOrderMap: Map<string, 1 | 2 | 3>,
 ): BuilderState {
-  const n = ring.length
-  const ringSet = new Set(ring)
+  const ringSet = ringAtomSet(rings)
   const positions: Vec3[] = builder.atoms.map((a) => [...a.position] as Vec3)
   const lonePairDirsByAtom: (Vec3[] | undefined)[] = builder.atoms.map(
     () => undefined,
   )
 
-  // Typical edge length along the ring
-  let edgeLen = 0
-  let edgeCount = 0
-  for (let i = 0; i < n; i++) {
-    const a = ring[i]
-    const b = ring[(i + 1) % n]
-    const order = bondOrderMap.get(`${a}:${b}`) ?? 1
-    edgeLen += defaultBondLength(
-      builder.atoms[a].element,
-      builder.atoms[b].element,
-      order,
-    )
-    edgeCount++
-  }
-  edgeLen = edgeCount ? edgeLen / edgeCount : 1.54
-  const radius = edgeLen / (2 * Math.sin(Math.PI / n))
-  const chair = sixRingShouldChairPucker(ring, adj, bondOrderMap)
-
-  for (let i = 0; i < n; i++) {
-    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n
-    const z = chair ? (i % 2 === 0 ? 1 : -1) * edgeLen * 0.22 : 0
-    positions[ring[i]] = [
-      radius * Math.cos(ang),
-      radius * Math.sin(ang),
-      z,
-    ]
+  const ringPos = placeAllHeavyRings(
+    rings,
+    (a, b) =>
+      defaultBondLength(
+        builder.atoms[a].element,
+        builder.atoms[b].element,
+        bondOrderMap.get(`${a}:${b}`) ?? 1,
+      ),
+    {
+      adj,
+      chairFor: (ring) =>
+        sixRingShouldChairPucker(ring, rings, adj, bondOrderMap),
+    },
+  )
+  for (const [idx, p] of ringPos) {
+    positions[idx] = [...p] as Vec3
   }
 
-  const placed = new Set<number>(ring)
+  const placed = new Set<number>(ringSet)
   const parentOf = new Map<number, number>()
-  const queue: number[] = [...ring]
+  const queue: number[] = [...ringSet]
 
   // Seed: place non-ring neighbors of each ring atom with local VSEPR
   while (queue.length > 0) {
@@ -619,17 +598,6 @@ function snapCyclicMoleculeToVsepr(
         const sn = neighbors.length + lp
         const slots = electronDomainSlots(sn, neighbors.length, lp)
         if (slots?.lonePairDirs.length) {
-          // Orient LPs away from ring centroid in the local frame roughly
-          const centroid: Vec3 = [0, 0, 0]
-          for (const idx of ring) {
-            centroid[0] += positions[idx][0]
-            centroid[1] += positions[idx][1]
-            centroid[2] += positions[idx][2]
-          }
-          centroid[0] /= n
-          centroid[1] /= n
-          centroid[2] /= n
-          const outward = normalize(sub(positions[u], centroid))
           const ringDirs = neighbors
             .filter((v) => ringSet.has(v))
             .map((v) => normalize(sub(positions[v], positions[u])))
@@ -641,7 +609,6 @@ function snapCyclicMoleculeToVsepr(
             lonePairDirsByAtom[u] = slots.lonePairDirs.map((d) =>
               normalize(rotateVector(d, rot.axis, rot.angle)),
             )
-            void outward
           }
         }
       }
@@ -654,12 +621,11 @@ function snapCyclicMoleculeToVsepr(
     if (!slots || slots.ligandDirs.length < neighbors.length) continue
 
     if (ringSet.has(u)) {
-      // Fix the two (or more) ring neighbor directions, map remaining slots to children
+      // Fix ring neighbor directions (2 for simple rings, 3 at fusion/bridgeheads)
       const ringNeighbors = neighbors.filter((v) => ringSet.has(v))
       const fixedDirs = ringNeighbors.map((v) =>
         normalize(sub(positions[v], positions[u])),
       )
-      // Rotate canonical slots so the first fixedDirs.length ligand dirs match ring bonds
       let bestOriented = slots.ligandDirs.map((d) => normalize(d))
       let bestLps = slots.lonePairDirs.map((d) => normalize(d))
       let bestCost = Number.POSITIVE_INFINITY
@@ -675,7 +641,6 @@ function snapCyclicMoleculeToVsepr(
           let orientedLps = slots.lonePairDirs.map((d) =>
             normalize(rotateVector(d, rot.axis, rot.angle)),
           )
-          // Optional 180° flip around tgt0 to try matching a second ring neighbor
           if (fixedDirs.length >= 2 && sign < 0) {
             oriented = oriented.map((d) =>
               normalize(rotateVector(d, tgt0, Math.PI)),
@@ -700,7 +665,6 @@ function snapCyclicMoleculeToVsepr(
         }
       }
 
-      // Ligand dirs used by ring neighbors (closest match), remaining go to children
       const used = new Set<number>()
       for (const fd of fixedDirs) {
         let bestI = -1
@@ -833,7 +797,8 @@ function snapCyclicMoleculeToVsepr(
 
 /**
  * Snap every center in the molecule to its VSEPR geometry.
- * Cyclic frameworks are kept as rings (not opened into a linear BFS tree).
+ * Cyclic frameworks (including fused / multiple rings) stay as rings instead
+ * of being opened into a linear BFS tree.
  */
 export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
   if (builder.atoms.length < 2) return builder
@@ -848,9 +813,9 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
     bondOrderMap.set(`${b.b}:${b.a}`, b.order)
   }
 
-  const ring = findShortestHeavyCycle(builder)
-  if (ring && ring.length >= 3) {
-    return snapCyclicMoleculeToVsepr(builder, ring, adj, bondOrderMap)
+  const rings = findAllHeavyRings(builder.atoms, builder.bonds)
+  if (rings.length > 0) {
+    return snapCyclicMoleculeToVsepr(builder, rings, adj, bondOrderMap)
   }
 
   const root = builder.centralAtom
@@ -980,9 +945,15 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
   }
 }
 
-/** Build a catalog-ready MoleculeDef enriched with VSEPR labels, centered at its geometric center. */
+/**
+ * Build a catalog-ready MoleculeDef enriched with VSEPR labels.
+ * Positions are centered on the geometric centroid (so the molecule sits in
+ * the middle of the viewport). Highest-connectivity atom remains `centralAtom`
+ * for geometry / hybridization / bond-angle reporting only.
+ */
 export function builderToStudyDef(builder: BuilderState): MoleculeDef {
-  const raw = builderToDef(builder)
+  const hub = highestConnectivityAtom(builder)
+  const raw = builderToDef({ ...builder, centralAtom: hub })
   const n = raw.atoms.length
   let cx = 0
   let cy = 0
@@ -1001,6 +972,7 @@ export function builderToStudyDef(builder: BuilderState): MoleculeDef {
     n > 0
       ? {
           ...raw,
+          centralAtom: hub,
           atoms: raw.atoms.map((a) => ({
             ...a,
             position: [
@@ -1011,7 +983,7 @@ export function builderToStudyDef(builder: BuilderState): MoleculeDef {
           })),
         }
       : raw
-  const suggestion = suggestVsepr(builder)
+  const suggestion = suggestVsepr(builder, hub)
   if (!suggestion) return base
   return {
     ...base,
@@ -1020,7 +992,7 @@ export function builderToStudyDef(builder: BuilderState): MoleculeDef {
     molecularGeometry: suggestion.molecularGeometry,
     bondAngles: suggestion.idealAngles,
     angleLabel: suggestion.angleLabel,
-    notes: `Built in Molecule Builder. VSEPR: ${suggestion.electronGeometry} electron geometry → ${suggestion.molecularGeometry}.`,
+    notes: `Built in Molecule Builder. VSEPR at highest-connectivity atom: ${suggestion.electronGeometry} → ${suggestion.molecularGeometry}.`,
   }
 }
 

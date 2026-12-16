@@ -6,12 +6,17 @@ import {
 import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
 import {
   canAddBondToAtom,
-  maxLonePairsForAtom,
+  canReplaceAtom,
   totalNeededHydrogens,
   type BuilderPaletteTarget,
   type BuilderTool,
 } from '../model/builder'
 import { stericSummary, suggestVsepr } from '../model/builderSmart'
+import {
+  formalChargeForAtom,
+  formalCharges,
+  formatFormalCharge,
+} from '../model/formalCharge'
 import { renderLewisSvg } from './lewisSvg'
 import type { ResolvedMolecule } from '../model/geometry'
 import { formatAngleList, measuredAngles } from '../model/geometry'
@@ -53,9 +58,9 @@ export interface ControlHandlers {
   onBuilderSetActiveCenter: (atomIndex: number) => void
   onBuilderAddSubstituent: () => void
   onBuilderAutoSelectAdded: (enabled: boolean) => void
-  onBuilderLonePairs: (count: number) => void
   onBuilderBondOrder: (order: 1 | 2 | 3) => void
   onBuilderFillHydrogens: () => void
+  onBuilderReplaceSelected: () => void
   onBuilderDeleteSelected: () => void
   onBuilderClear: () => void
   onBuilderSnapBond: (bondIndex: number) => void
@@ -204,6 +209,24 @@ export function orientReadoutHtml(orient: MoleculeOrientation): string {
   const chip = (axis: string, deg: number) =>
     `<span class="orient-chip">${axis} ${Math.round(deg) % 360}°</span>`
   return chip('X', orient.x) + chip('Y', orient.y) + chip('Z', orient.z)
+}
+
+/** One line per distinct element-pair + order (e.g. both O–H bonds → one entry). */
+function distinctBondLengthLines(resolved: ResolvedMolecule): string[] {
+  const kind = (order: 1 | 2 | 3) =>
+    order === 1 ? 'single' : order === 2 ? 'double' : 'triple'
+  const seen = new Set<string>()
+  const lines: string[] = []
+  for (const b of resolved.bonds) {
+    const ea = resolved.atoms[b.a]?.element ?? '?'
+    const eb = resolved.atoms[b.b]?.element ?? '?'
+    const [lo, hi] = ea <= eb ? [ea, eb] : [eb, ea]
+    const key = `${lo}-${hi}-${b.order}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    lines.push(`${lo}–${hi} ${b.length.toFixed(2)} Å (${kind(b.order)})`)
+  }
+  return lines
 }
 
 function centralStericInfo(resolved: ResolvedMolecule): {
@@ -462,10 +485,63 @@ export function mountShell(app: HTMLElement): {
     <div class="lab" id="lab-root">
       <header class="lab-header">
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="brand-tile" x1="4" y1="2" x2="38" y2="40" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#1a3a44"/>
+                  <stop offset="1" stop-color="#0a161c"/>
+                </linearGradient>
+                <radialGradient id="brand-cloud" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(20 17) rotate(90) scale(16 14)">
+                  <stop stop-color="#2de2c5" stop-opacity=".55"/>
+                  <stop offset=".55" stop-color="#19c7ab" stop-opacity=".18"/>
+                  <stop offset="1" stop-color="#19c7ab" stop-opacity="0"/>
+                </radialGradient>
+                <linearGradient id="brand-bond" x1="11" y1="12" x2="29" y2="28" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#7af0d8"/>
+                  <stop offset="1" stop-color="#ffd166" stop-opacity=".85"/>
+                </linearGradient>
+                <radialGradient id="brand-core" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(18.5 16.5) scale(6)">
+                  <stop stop-color="#ffffff"/>
+                  <stop offset=".35" stop-color="#9ff5e6"/>
+                  <stop offset="1" stop-color="#0e8a76"/>
+                </radialGradient>
+                <radialGradient id="brand-h" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(10.2 10.2) scale(3.8)">
+                  <stop stop-color="#ffffff"/>
+                  <stop offset="1" stop-color="#b7d4cf"/>
+                </radialGradient>
+                <radialGradient id="brand-gold" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(27.4 26.2) scale(4.2)">
+                  <stop stop-color="#ffe9a8"/>
+                  <stop offset="1" stop-color="#e6a817"/>
+                </radialGradient>
+                <filter id="brand-glow" x="-40%" y="-40%" width="180%" height="180%">
+                  <feGaussianBlur stdDeviation="1.4" result="b"/>
+                  <feMerge>
+                    <feMergeNode in="b"/>
+                    <feMergeNode in="SourceGraphic"/>
+                  </feMerge>
+                </filter>
+              </defs>
+              <rect width="40" height="40" rx="12" fill="url(#brand-tile)"/>
+              <rect x=".75" y=".75" width="38.5" height="38.5" rx="11.25" stroke="#2de2c5" stroke-opacity=".28"/>
+              <circle cx="20" cy="17" r="15" fill="url(#brand-cloud)"/>
+              <ellipse cx="20" cy="20" rx="13.5" ry="5.2" stroke="#2de2c5" stroke-opacity=".35" stroke-width="1" transform="rotate(-28 20 20)"/>
+              <ellipse cx="20" cy="20" rx="13.5" ry="5.2" stroke="#ffd166" stroke-opacity=".22" stroke-width="1" transform="rotate(38 20 20)"/>
+              <g filter="url(#brand-glow)">
+                <path d="M11.2 11.5L18.6 17.4L28.2 27.2" stroke="url(#brand-bond)" stroke-width="2.4" stroke-linecap="round"/>
+                <path d="M28.4 11.8L21.2 17.2" stroke="url(#brand-bond)" stroke-width="2.4" stroke-linecap="round"/>
+                <circle cx="11" cy="11" r="3.5" fill="url(#brand-h)"/>
+                <circle cx="29" cy="11.2" r="3.5" fill="url(#brand-h)"/>
+                <circle cx="29.2" cy="28" r="3.9" fill="url(#brand-gold)"/>
+                <circle cx="19.5" cy="17.5" r="5" fill="url(#brand-core)"/>
+              </g>
+              <circle cx="17.8" cy="15.6" r="1.35" fill="#fff" fill-opacity=".75"/>
+              <circle cx="27.8" cy="26.5" r="1" fill="#fff" fill-opacity=".55"/>
+            </svg>
+          </span>
           <div>
-            <h1>Molecular Structure &amp; Polarity</h1>
-            <p class="tagline">Explore shape, bonds, and electron sharing</p>
+            <h1>Molecule Lab</h1>
+            <p class="tagline">Build shapes, see polarity, watch forces</p>
           </div>
         </div>
         <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Lesson mode"></div>
@@ -523,11 +599,17 @@ export function bindControls(
     if (btn?.dataset.topTab) handlers.onTopTab(btn.dataset.topTab as TopTab)
   })
 
+  left.addEventListener('click', (e) => {
+    const focusBtn = (e.target as HTMLElement).closest<HTMLElement>(
+      '[data-visualizer-mode]',
+    )
+    if (focusBtn?.dataset.visualizerMode) {
+      handlers.onMode(focusBtn.dataset.visualizerMode as LabMode)
+    }
+  })
+
   left.addEventListener('change', (e) => {
     const t = e.target as HTMLElement
-    if (t instanceof HTMLSelectElement && t.id === 'visualizer-mode-select') {
-      handlers.onMode(t.value as LabMode)
-    }
     if (t instanceof HTMLSelectElement && t.id === 'molecule-select') {
       handlers.onMolecule(t.value)
     }
@@ -566,7 +648,7 @@ export function bindControls(
 
   const onBuilderClick = (e: Event) => {
     const t = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-make-center], [data-builder-lp], [data-builder-fill-h], [data-builder-delete-selected], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-snap-whole-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
+      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-make-center], [data-builder-fill-h], [data-builder-replace], [data-builder-delete-selected], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-snap-whole-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
     )
     if (!t) return
     if (t.dataset.builderTool) {
@@ -594,11 +676,11 @@ export function bindControls(
     if (t.hasAttribute('data-builder-add-sub')) {
       handlers.onBuilderAddSubstituent()
     }
-    if (t.dataset.builderLp !== undefined) {
-      handlers.onBuilderLonePairs(parseInt(t.dataset.builderLp, 10))
-    }
     if (t.hasAttribute('data-builder-fill-h')) {
       handlers.onBuilderFillHydrogens()
+    }
+    if (t.hasAttribute('data-builder-replace')) {
+      handlers.onBuilderReplaceSelected()
     }
     if (t.hasAttribute('data-builder-delete-selected')) {
       handlers.onBuilderDeleteSelected()
@@ -856,7 +938,12 @@ export function bindControls(
     const canRedo = state.builderFuture.length > 0
     const canLoad = state.builder.atoms.length > 0
 
-    const overlaysHtml = OVERLAY_META.filter((o) => o.modes.includes(state.mode))
+    // In the visualizer, keep every overlay visible; focus only checks the relevant ones.
+    const overlaysHtml = OVERLAY_META.filter((o) =>
+      visualizer
+        ? o.modes.some((m) => VISUALIZER_MODES.includes(m))
+        : o.modes.includes(state.mode),
+    )
       .map(
         (o) => `
               <label class="toggle">
@@ -870,28 +957,15 @@ export function bindControls(
       const centralIdx = state.builder.centralAtom
       const centralAtom = state.builder.atoms[centralIdx] ?? null
       const hasCentral = centralAtom !== null
-      const lpTargetIdx =
+      const selectedIdx =
         hasCentral &&
         state.selectedSide === 'A' &&
         state.selectedAtom !== null &&
         state.selectedAtom < state.builder.atoms.length
           ? state.selectedAtom
           : centralIdx
-      const lpAtom = state.builder.atoms[lpTargetIdx] ?? null
-      const lpCount = lpAtom?.lonePairs ?? 0
-      const maxLp = hasCentral ? maxLonePairsForAtom(state.builder, lpTargetIdx) : 0
-      const lpTargetLabel = lpAtom
-        ? lpTargetIdx === centralIdx
-          ? `${lpAtom.element} (center)`
-          : `${lpAtom.element} (atom ${lpTargetIdx + 1})`
-        : 'atom'
-      const addParent =
-        hasCentral &&
-        state.selectedSide === 'A' &&
-        state.selectedAtom !== null &&
-        state.selectedAtom < state.builder.atoms.length
-          ? state.selectedAtom
-          : centralIdx
+      const selectedAtom = state.builder.atoms[selectedIdx] ?? null
+      const addParent = hasCentral ? centralIdx : 0
       const canAdd =
         !hasCentral ||
         canAddBondToAtom(
@@ -902,6 +976,17 @@ export function bindControls(
         )
       const neededH = hasCentral ? totalNeededHydrogens(state.builder) : 0
       const activePaletteEl = state.builder.paletteElement
+      const canReplace =
+        hasCentral &&
+        selectedAtom !== null &&
+        canReplaceAtom(state.builder, selectedIdx, activePaletteEl)
+      const replaceTitle = !hasCentral
+        ? 'Select an atom to replace'
+        : selectedAtom?.element === activePaletteEl
+          ? `Selected atom is already ${activePaletteEl}`
+          : !canReplace
+            ? `Cannot replace with ${activePaletteEl} — too many bonds for that element`
+            : `Change selected ${selectedAtom?.element ?? 'atom'} to ${activePaletteEl}`
       const bondFromReady =
         state.builder.tool === 'bond' &&
         state.selectedSide === 'A' &&
@@ -914,9 +999,9 @@ export function bindControls(
               ? 'Pick an element below and click Add to place the central atom.'
               : state.builder.tool === 'bond'
                 ? bondFromReady
-                  ? `Bond mode: click a second atom to connect it to ${lpAtom?.element ?? 'the selection'} (bond order ${state.builder.bondOrder}).`
+                  ? `Bond mode: click a second atom to connect it to ${selectedAtom?.element ?? 'the selection'} (bond order ${state.builder.bondOrder}).`
                   : 'Bond mode: click the first atom, then the second atom to connect them.'
-                : 'Add attaches to the selected atom. Click an atom to choose where the next Add goes; Bond then click two atoms to close a ring.'
+                : 'Add grows from the central atom. Replace swaps the selected atom.'
           }</p>
           ${paletteHtml(activePaletteEl)}
           <div class="builder-add-row ${hasCentral ? 'has-bonds' : ''}">
@@ -941,32 +1026,52 @@ export function bindControls(
             <input type="checkbox" data-builder-auto-select ${state.builder.autoSelectAdded ? 'checked' : ''} />
             <span>After Add, make new atom central <span class="builder-add-opt-hint">(skips H)</span></span>
           </label>
-          <div class="builder-lp-row">
-            <span class="field-label">Lone pairs · ${lpTargetLabel}</span>
-            <div class="builder-lp-stepper">
-              <button type="button" class="tool-btn" data-builder-lp="${lpCount - 1}"
-                ${!hasCentral || lpCount <= 0 ? 'disabled' : ''}>−</button>
-              <span class="lp-count">${lpCount}</span>
-              <button type="button" class="tool-btn" data-builder-lp="${lpCount + 1}"
-                ${!hasCentral || lpCount >= maxLp ? 'disabled' : ''}>+</button>
+          <div class="builder-actions">
+            <div class="builder-tools-3">
+              <button type="button" class="tool-btn ${state.builder.tool === 'bond' ? 'active' : ''}"
+                data-builder-tool="bond"
+                title="Bond two existing atoms"
+                ${hasCentral ? '' : 'disabled'}>Bond</button>
+              <button type="button" class="tool-btn" data-builder-fill-h
+                title="Saturate open valences with hydrogens"
+                ${neededH > 0 ? '' : 'disabled'}>Fill H${neededH > 0 ? ` (+${neededH})` : ''}</button>
+              <button type="button" class="tool-btn" data-builder-replace
+                title="${replaceTitle}"
+                ${canReplace ? '' : 'disabled'}>Replace → ${activePaletteEl}</button>
             </div>
-          </div>
-          <div class="builder-tools-3">
-            <button type="button" class="tool-btn" data-builder-fill-h
-              title="Saturate open valences with hydrogens"
-              ${neededH > 0 ? '' : 'disabled'}>Fill H${neededH > 0 ? ` (+${neededH})` : ''}</button>
-            <button type="button" class="tool-btn ${state.builder.tool === 'bond' ? 'active' : ''}"
-              data-builder-tool="bond"
-              title="Bond an existing atom to the active center"
-              ${hasCentral ? '' : 'disabled'}>Bond</button>
-            <button type="button" class="tool-btn danger-btn"
-              data-builder-delete-selected
-              ${hasCentral ? '' : 'disabled'}>Delete ${lpAtom ? lpAtom.element : 'atom'}</button>
-          </div>
-          <div class="builder-tools-3">
-            <button type="button" class="tool-btn" data-builder-undo ${canUndo ? '' : 'disabled'}>Undo</button>
-            <button type="button" class="tool-btn" data-builder-redo ${canRedo ? '' : 'disabled'}>Redo</button>
-            <button type="button" class="tool-btn" data-builder-clear ${hasCentral ? '' : 'disabled'}>Clear</button>
+            <div class="builder-tools-2">
+              <button type="button" class="tool-btn builder-icon-btn" data-builder-undo ${canUndo ? '' : 'disabled'}>
+                <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
+                    d="M4.5 6.5H10a3 3 0 0 1 0 6H8.5"/>
+                  <path fill="currentColor" d="M4.5 3.2 1.8 6.5l2.7 3.3V3.2z"/>
+                </svg>
+                Undo
+              </button>
+              <button type="button" class="tool-btn builder-icon-btn" data-builder-redo ${canRedo ? '' : 'disabled'}>
+                <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
+                    d="M11.5 6.5H6a3 3 0 0 0 0 6h1.5"/>
+                  <path fill="currentColor" d="M11.5 3.2 14.2 6.5l-2.7 3.3V3.2z"/>
+                </svg>
+                Redo
+              </button>
+            </div>
+            <div class="builder-tools-2">
+              <button type="button" class="tool-btn danger-btn"
+                data-builder-delete-selected
+                title="Delete the selected atom and its disconnected substituents"
+                ${hasCentral ? '' : 'disabled'}>Delete ${selectedAtom ? selectedAtom.element : 'atom'}</button>
+              <button type="button" class="tool-btn danger-btn builder-icon-btn"
+                data-builder-clear
+                title="Remove every atom and start over"
+                ${hasCentral ? '' : 'disabled'}>
+                <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path fill="currentColor" d="M6 2h4l.5 1H14v1.5H2V3h3.5L6 2zm1 4v6H5.5V6H7zm2.5 0v6H8V6h1.5zM4 5h8l-.7 9H4.7L4 5z"/>
+                </svg>
+                Clear
+              </button>
+            </div>
           </div>
         </section>
 
@@ -1012,7 +1117,12 @@ export function bindControls(
         <h2>${induced ? 'Molecules' : 'Molecule'}</h2>
         <div class="field">
           <span class="field-label">${induced ? 'Molecule A' : 'Choose'}</span>
-          ${moleculeDropdown('molecule-select', state.moleculeId, induced ? 'Molecule A' : 'Molecule', customOpt)}
+          ${moleculeDropdown(
+            'molecule-select',
+            induced ? state.inducedMoleculeAId : state.moleculeId,
+            induced ? 'Molecule A' : 'Molecule',
+            customOpt,
+          )}
         </div>
         ${
           induced
@@ -1025,23 +1135,6 @@ export function bindControls(
             : ''
         }
       </section>
-      ${
-        visualizer
-          ? `
-      <section class="control-block">
-        <h2>Focus</h2>
-        <label class="field">
-          <select id="visualizer-mode-select" aria-label="Molecule Visualizer lesson focus">
-            ${VISUALIZER_MODES.map(
-              (m) =>
-                `<option value="${m}" ${state.mode === m ? 'selected' : ''}>${MODE_LABELS[m]}</option>`,
-            ).join('')}
-          </select>
-        </label>
-      </section>`
-          : ''
-      }
-
       ${
         induced
           ? `
@@ -1063,7 +1156,19 @@ export function bindControls(
       }
 
       <section class="control-block">
-        <h2>View &amp; Overlays</h2>
+        <h2>View</h2>
+        ${
+          visualizer
+            ? `
+        <div class="focus-modes" role="group" aria-label="Lesson focus">
+          ${VISUALIZER_MODES.map(
+            (m) =>
+              `<button type="button" class="tool-btn ${state.mode === m ? 'active' : ''}"
+                data-visualizer-mode="${m}">${MODE_LABELS[m]}</button>`,
+          ).join('')}
+        </div>`
+            : ''
+        }
         <label class="field">
           <span class="field-label">Representation</span>
           <select id="rep-select">
@@ -1071,7 +1176,7 @@ export function bindControls(
             <option value="spaceFill" ${state.representation === 'spaceFill' ? 'selected' : ''}>Space-filling</option>
           </select>
         </label>
-        <label class="field slider-field">
+        <label class="field slider-field compact">
           <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(state.cloudOpacity * 100)}%</strong></span>
           <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${state.cloudOpacity}" aria-label="Electron cloud visibility" />
           <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
@@ -1114,7 +1219,11 @@ export function bindControls(
       <section class="control-block lewis-block">
         <h2>Lewis Structure</h2>
         <div class="lewis-card">
-          ${renderLewisSvg(resolved, state.selectedSide === 'A' ? state.selectedAtom : null)}
+          ${renderLewisSvg(
+            resolved,
+            state.selectedSide === 'A' ? state.selectedAtom : null,
+            formalCharges(resolved),
+          )}
         </div>
       </section>
       `
@@ -1155,17 +1264,7 @@ export function bindControls(
             showBonds && !builder
               ? `<div><dt>Bond lengths</dt><dd>${
                   resolved.bonds.length
-                    ? resolved.bonds
-                        .map((b) => {
-                          const kind =
-                            b.order === 1
-                              ? 'single'
-                              : b.order === 2
-                                ? 'double'
-                                : 'triple'
-                          return `${b.length.toFixed(2)} Å (${kind})`
-                        })
-                        .join('<br>')
+                    ? distinctBondLengthLines(resolved).join('<br>')
                     : '—'
                 }</dd></div>`
               : ''
@@ -1212,6 +1311,16 @@ export function bindControls(
                   : ''
             }</h3>
             ${periodicTileHtml(selected.element, selected.en)}
+            ${(() => {
+              const fcResolved =
+                induced && state.selectedSide === 'B' && resolvedB
+                  ? resolvedB
+                  : resolved
+              const fc = formalChargeForAtom(fcResolved, selected.index)
+              if (fc === 0) return ''
+              const cls = fc > 0 ? 'fc-pos' : 'fc-neg'
+              return `<p class="fc-inspector">Formal charge · <span class="${cls}">${formatFormalCharge(fc)}</span></p>`
+            })()}
           </div>`
             : ''
         }

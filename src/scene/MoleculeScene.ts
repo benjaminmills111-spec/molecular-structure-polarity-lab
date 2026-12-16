@@ -20,6 +20,10 @@ import {
   type InteractionResult,
   type WorldPlacement,
 } from '../model/interaction'
+import {
+  formalCharges,
+  formatFormalCharge,
+} from '../model/formalCharge'
 import { type PolarityResult } from '../model/polarity'
 import type { LabState, Representation } from '../model/types'
 import type { Vec3 } from '../data/molecules'
@@ -122,7 +126,8 @@ export class MoleculeScene {
   constructor(container: HTMLElement) {
     this.softParticleTexture = createSoftParticleTexture()
     this.container = container
-    this.scene.background = new THREE.Color(0x0f1c24)
+    this.scene.background = new THREE.Color(0x0d1820)
+    this.scene.fog = new THREE.FogExp2(0x0d1820, 0.022)
 
     const w = container.clientWidth || 640
     const h = container.clientHeight || 480
@@ -134,7 +139,7 @@ export class MoleculeScene {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     this.renderer.setSize(w, h)
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.06
+    this.renderer.toneMappingExposure = 1.0
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.domElement.className = 'lab-canvas'
     container.appendChild(this.renderer.domElement)
@@ -154,28 +159,29 @@ export class MoleculeScene {
     this.controls.maxDistance = 60
     this.controls.target.set(0, 0, 0)
 
-    const hemi = new THREE.HemisphereLight(0xf8fffd, 0x9cb8b0, 0.95)
-    const key = new THREE.DirectionalLight(0xfffbf2, 1.35)
-    key.position.set(5, 9, 7)
-    const rim = new THREE.DirectionalLight(0x9be3d6, 0.7)
-    rim.position.set(-6, 4, -6)
-    const fill = new THREE.DirectionalLight(0xd8ece7, 0.38)
-    fill.position.set(-3, -5, 4)
+    // Soft, even lighting — matte form without specular hotspots
+    const hemi = new THREE.HemisphereLight(0xdceff0, 0x1a2c34, 1.05)
+    const key = new THREE.DirectionalLight(0xe8f2f0, 0.55)
+    key.position.set(4, 9, 6)
+    const rim = new THREE.DirectionalLight(0x6bc4b8, 0.4)
+    rim.position.set(-6, 3, -5)
+    const fill = new THREE.DirectionalLight(0xa8c4cc, 0.5)
+    fill.position.set(-3, -1, 5)
     this.scene.add(hemi, key, rim, fill, this.root)
 
-    // Soft-edged holo-stage disc beneath the molecule
+    // Soft stage disc beneath the molecule
     const ground = new THREE.Mesh(
-      new THREE.CircleGeometry(9, 64),
+      new THREE.CircleGeometry(8, 72),
       new THREE.MeshBasicMaterial({
         map: this.softParticleTexture,
-        color: 0x1e5c58,
+        color: 0x1a5c56,
         transparent: true,
-        opacity: 0.35,
+        opacity: 0.26,
         depthWrite: false,
       }),
     )
     ground.rotation.x = -Math.PI / 2
-    ground.position.y = -2.2
+    ground.position.y = -2.15
     this.scene.add(ground)
 
     this.scaleRulerEl = container.parentElement?.querySelector('#scale-ruler') ?? null
@@ -635,6 +641,8 @@ export class MoleculeScene {
     const posOf = (local: Vec3) =>
       useGroup ? this.localVec(local, placement) : this.worldVec(local, placement)
 
+    const fcByIndex = formalCharges(resolved)
+
     const atomColorByIndex: number[] = []
     for (const atom of resolved.atoms) {
       const info = ELEMENTS[atom.element]
@@ -656,12 +664,13 @@ export class MoleculeScene {
         selectedAtom === atom.index
       const mat = new THREE.MeshStandardMaterial({
         color,
-        metalness: 0.02,
-        roughness: 0.72,
-        emissive: selected ? 0x1a7a6d : 0x000000,
-        emissiveIntensity: selected ? 0.28 : 0,
+        metalness: 0,
+        roughness: 0.88,
+        flatShading: false,
+        emissive: selected ? 0x1a7a6d : color,
+        emissiveIntensity: selected ? 0.22 : 0.04,
       })
-      const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 36, 28), mat)
+      const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 48, 36), mat)
       mesh.position.copy(posOf(atom.position))
       mesh.userData.atomIndex = selectable ? atom.index : -1
       mesh.userData.side = selectable ? side : undefined
@@ -675,11 +684,11 @@ export class MoleculeScene {
 
       if (selected) {
         const halo = new THREE.Mesh(
-          new THREE.SphereGeometry(radius * 1.16, 28, 20),
+          new THREE.SphereGeometry(radius * 1.18, 36, 28),
           new THREE.MeshBasicMaterial({
-            color: 0x26b39f,
+            color: 0x2de2c5,
             transparent: true,
-            opacity: 0.22,
+            opacity: 0.18,
             side: THREE.BackSide,
             depthWrite: false,
           }),
@@ -689,9 +698,18 @@ export class MoleculeScene {
 
       const label = document.createElement('div')
       label.className = 'atom-label'
-      label.textContent = mol.labelPrefix
+      const symbol = mol.labelPrefix
         ? `${mol.labelPrefix}${atom.element}`
         : atom.element
+      const fc = fcByIndex[atom.index] ?? 0
+      if (fc !== 0) {
+        const chip = document.createElement('span')
+        chip.className = `fc-badge ${fc > 0 ? 'fc-pos' : 'fc-neg'}`
+        chip.textContent = formatFormalCharge(fc)
+        label.append(document.createTextNode(symbol), chip)
+      } else {
+        label.textContent = symbol
+      }
       if (selected) label.classList.add('selected')
       const labelObj = new CSS2DObject(label)
       labelObj.position.set(0, radius + 0.12, 0)
@@ -780,12 +798,35 @@ export class MoleculeScene {
     // Net dipole stays in the scene frame (does not spin with the molecule group).
     this.attachTarget = this.root
     if (overlays.netDipole && polarity.netMagnitude > 0.2) {
+      const isCustom =
+        resolved.def.id === 'custom' || resolved.def.category === 'Builder'
       const isNonpolarDiatomic =
         resolved.atoms.length === 2 &&
         resolved.atoms[0].element === resolved.atoms[1].element
-      const centerLocal = isNonpolarDiatomic
-        ? midpoint(resolved.atoms[0].position, resolved.atoms[1].position)
-        : (resolved.atoms[resolved.def.centralAtom]?.position ?? ([0, 0, 0] as Vec3))
+
+      let centerLocal: Vec3
+      if (isCustom) {
+        let cx = 0
+        let cy = 0
+        let cz = 0
+        for (const atom of resolved.atoms) {
+          cx += atom.position[0]
+          cy += atom.position[1]
+          cz += atom.position[2]
+        }
+        const nAt = Math.max(1, resolved.atoms.length)
+        centerLocal = [cx / nAt, cy / nAt, cz / nAt]
+      } else if (isNonpolarDiatomic) {
+        centerLocal = midpoint(
+          resolved.atoms[0].position,
+          resolved.atoms[1].position,
+        )
+      } else {
+        centerLocal =
+          resolved.atoms[resolved.def.centralAtom]?.position ??
+          ([0, 0, 0] as Vec3)
+      }
+
       const origin = this.worldVec(centerLocal, placement)
       const dirWorld = new THREE.Vector3(...polarity.netDipole)
       const dirUnit = dirWorld.clone().normalize()
@@ -802,7 +843,8 @@ export class MoleculeScene {
       }
 
       const baseLen = dirWorld.length() * SCALE * 1.35
-      const minClearLen = maxProj + (representation === 'spaceFill' ? 1.15 : 0.75)
+      const minClearLen =
+        maxProj + (representation === 'spaceFill' ? 1.15 : 0.75)
       const arrowLen = Math.max(baseLen, minClearLen)
       const arrowVec = dirUnit.clone().multiplyScalar(arrowLen)
 
@@ -816,10 +858,13 @@ export class MoleculeScene {
 
       const el = document.createElement('div')
       el.className = 'measure-label net-dipole'
-      el.textContent = mol.labelPrefix ? `${mol.labelPrefix} net dipole` : 'Net dipole'
+      el.textContent = mol.labelPrefix
+        ? `${mol.labelPrefix} net dipole`
+        : 'Net dipole'
       const obj = new CSS2DObject(el)
-      const labelPos = origin.clone().addScaledVector(dirUnit, arrowLen + 0.35)
-      obj.position.copy(labelPos)
+      obj.position.copy(
+        origin.clone().addScaledVector(dirUnit, arrowLen + 0.35),
+      )
       this.root.add(obj)
     }
 
@@ -1046,13 +1091,13 @@ export class MoleculeScene {
     const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5)
     dir.normalize()
 
-    const radius = order === 1 ? 0.072 : order === 2 ? 0.056 : 0.048
+    const radius = order === 1 ? 0.08 : order === 2 ? 0.058 : 0.05
     const offsets =
       order === 1
         ? [0]
         : order === 2
-          ? [-0.12, 0.12]
-          : [-0.16, 0, 0.16]
+          ? [-0.125, 0.125]
+          : [-0.165, 0, 0.165]
 
     // Build a basis perpendicular to the bond for multi-bond offset
     const up = Math.abs(dir.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0)
@@ -1060,18 +1105,17 @@ export class MoleculeScene {
 
     const halfLen = len * 0.48
     const tint = (hex: number) =>
-      new THREE.Color(hex).lerp(new THREE.Color(0xc8d4d1), 0.25)
+      new THREE.Color(hex).lerp(new THREE.Color(0xb8c8c4), 0.12)
 
-    const matA = new THREE.MeshStandardMaterial({
-      color: selected ? 0x1a7a6d : tint(colorA),
-      metalness: 0.04,
-      roughness: 0.72,
-    })
-    const matB = new THREE.MeshStandardMaterial({
-      color: selected ? 0x1a7a6d : tint(colorB),
-      metalness: 0.04,
-      roughness: 0.72,
-    })
+    const bondMat = (hex: number) =>
+      new THREE.MeshStandardMaterial({
+        color: selected ? 0x1a7a6d : tint(hex),
+        metalness: 0,
+        roughness: 0.9,
+        flatShading: false,
+      })
+    const matA = bondMat(colorA)
+    const matB = bondMat(colorB)
 
     const quat = new THREE.Quaternion().setFromUnitVectors(
       new THREE.Vector3(0, 1, 0),
@@ -1079,7 +1123,7 @@ export class MoleculeScene {
     )
 
     for (const off of offsets) {
-      const geoA = new THREE.CylinderGeometry(radius, radius, halfLen, 18)
+      const geoA = new THREE.CylinderGeometry(radius, radius, halfLen, 24)
       const meshA = new THREE.Mesh(geoA, matA)
       meshA.position
         .copy(mid)
@@ -1090,7 +1134,7 @@ export class MoleculeScene {
       this.attachTarget.add(meshA)
       meshes.push(meshA)
 
-      const geoB = new THREE.CylinderGeometry(radius, radius, halfLen, 18)
+      const geoB = new THREE.CylinderGeometry(radius, radius, halfLen, 24)
       const meshB = new THREE.Mesh(geoB, matB)
       meshB.position
         .copy(mid)
