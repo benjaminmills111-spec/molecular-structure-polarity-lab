@@ -52,7 +52,6 @@ const ALL_MODES: LabMode[] = [
   'geometry',
   'bonds',
   'polarity',
-  'explore',
   'induced',
   'builder',
 ]
@@ -62,10 +61,12 @@ function parseParams(): Pick<LabState, 'moleculeId' | 'mode' | 'embed'> {
   const rawId = params.get('molecule') ?? 'h2o'
   // Custom only exists after a builder load in this session
   const moleculeId = rawId === 'custom' ? 'h2o' : getMolecule(rawId).id
-  const modeParam = params.get('mode') ?? 'explore'
+  // Legacy ?mode=explore → Geometry focus
+  const rawMode = params.get('mode') ?? 'geometry'
+  const modeParam = rawMode === 'explore' ? 'geometry' : rawMode
   const mode: LabMode = ALL_MODES.includes(modeParam as LabMode)
     ? (modeParam as LabMode)
-    : 'explore'
+    : 'geometry'
   const embed = params.get('embed') === '1'
   return { moleculeId, mode, embed }
 }
@@ -78,7 +79,7 @@ function degToRad(orient: MoleculeOrientation): Vec3 {
 function cloudOpacityForMode(mode: LabMode, current: number): number {
   // Geometry / Bonds focus on structure — hide the cloud
   if (mode === 'geometry' || mode === 'bonds') return 0
-  if (mode === 'polarity' || mode === 'explore') {
+  if (mode === 'polarity') {
     return current < 0.2 ? 0.55 : current
   }
   if (isInducedMode(mode)) return current < 0.35 ? 0.65 : current
@@ -126,10 +127,10 @@ const { canvasHost } = mountShell(app)
 const scene = new MoleculeScene(canvasHost)
 
 let state = createState()
-/** Remember last Geometry/Bonds/Polarity/Explore focus when leaving Molecule Visualizer. */
+/** Remember last Geometry/Bonds/Polarity focus when leaving Molecule Visualizer. */
 let lastVisualizerMode: LabMode = isVisualizerMode(state.mode)
   ? state.mode
-  : 'explore'
+  : 'geometry'
 
 function molecule(id: string) {
   return getMolecule(id, state.customMolecule)
@@ -490,7 +491,7 @@ const refreshUi = bindControls(app, {
   },
   onTopTab(tab: TopTab) {
     if (tab === 'visualizer') {
-      setMode(isVisualizerMode(lastVisualizerMode) ? lastVisualizerMode : 'explore')
+      setMode(isVisualizerMode(lastVisualizerMode) ? lastVisualizerMode : 'geometry')
       return
     }
     if (tab === 'induced') {
@@ -521,6 +522,16 @@ const refreshUi = bindControls(app, {
     handleAtomSelect(side, index)
   },
   onBuilderTool(tool: BuilderTool) {
+    // Bond requires a selected atom to enter; clicking Bond again still exits.
+    if (tool === 'bond' && state.builder.tool !== 'bond') {
+      if (
+        state.selectedSide !== 'A' ||
+        state.selectedAtom === null ||
+        state.selectedAtom >= state.builder.atoms.length
+      ) {
+        return
+      }
+    }
     const nextTool =
       tool === 'bond' && state.builder.tool === 'bond' ? 'substituent' : tool
     state = {
@@ -625,12 +636,14 @@ const refreshUi = bindControls(app, {
   },
   onBuilderReplaceSelected() {
     if (!state.builder.atoms.length) return
-    const targetIndex =
-      state.selectedSide === 'A' &&
-      state.selectedAtom !== null &&
-      state.selectedAtom < state.builder.atoms.length
-        ? state.selectedAtom
-        : state.builder.centralAtom
+    if (
+      state.selectedSide !== 'A' ||
+      state.selectedAtom === null ||
+      state.selectedAtom >= state.builder.atoms.length
+    ) {
+      return
+    }
+    const targetIndex = state.selectedAtom
     const next = replaceAtom(
       state.builder,
       targetIndex,
@@ -644,22 +657,7 @@ const refreshUi = bindControls(app, {
     })
   },
   onBuilderDeleteSelected() {
-    if (!state.builder.atoms.length) return
-    const targetIndex =
-      state.selectedSide === 'A' &&
-      state.selectedAtom !== null &&
-      state.selectedAtom < state.builder.atoms.length
-        ? state.selectedAtom
-        : state.builder.centralAtom
-    const next = removeAtom(state.builder, targetIndex)
-    commitBuilder(
-      { ...next, tool: 'substituent' },
-      {
-        selectedSide: null,
-        selectedAtom: null,
-        selectedBond: null,
-      },
-    )
+    deleteSelectedBuilderAtom()
   },
   onBuilderClear() {
     if (!state.builder.atoms.length && !state.builder.bonds.length) return
@@ -699,7 +697,7 @@ const refreshUi = bindControls(app, {
       customMolecule: custom,
       moleculeId: 'custom',
     }
-    setMode(isVisualizerMode(lastVisualizerMode) ? lastVisualizerMode : 'explore')
+    setMode(isVisualizerMode(lastVisualizerMode) ? lastVisualizerMode : 'geometry')
   },
   onBuilderLoadInduced() {
     if (!state.builder.atoms.length) return
@@ -846,6 +844,18 @@ function isTypingTarget(el: EventTarget | null): boolean {
 
 window.addEventListener('keydown', (e: KeyboardEvent) => {
   if (!isBuilderMode(state.mode) || isTypingTarget(e.target)) return
+
+  if (e.key === 'Escape') {
+    if (state.builder.tool === 'bond') {
+      e.preventDefault()
+      state = {
+        ...state,
+        builder: { ...state.builder, tool: 'substituent' },
+      }
+      render()
+    }
+    return
+  }
 
   const mod = e.ctrlKey || e.metaKey
   if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {

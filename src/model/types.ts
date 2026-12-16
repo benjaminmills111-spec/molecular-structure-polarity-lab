@@ -5,7 +5,6 @@ export type LabMode =
   | 'geometry'
   | 'bonds'
   | 'polarity'
-  | 'explore'
   | 'induced'
   | 'builder'
 export type Representation = 'ballStick' | 'spaceFill'
@@ -26,7 +25,7 @@ export interface MoleculeOrientation {
 }
 
 export interface LabState {
-  /** Molecule shown in Geometry / Bonds / Polarity / Explore */
+  /** Molecule shown in Geometry / Bonds / Polarity */
   moleculeId: string
   mode: LabMode
   representation: Representation
@@ -78,7 +77,6 @@ export const VISUALIZER_MODES: LabMode[] = [
   'geometry',
   'bonds',
   'polarity',
-  'explore',
 ]
 
 export function isVisualizerMode(mode: LabMode): boolean {
@@ -129,7 +127,6 @@ export function overlaysForMode(mode: LabMode): OverlayState {
         ...DEFAULT_OVERLAYS,
         lonePairs: true,
       }
-    case 'explore':
     default:
       return { ...DEFAULT_OVERLAYS }
   }

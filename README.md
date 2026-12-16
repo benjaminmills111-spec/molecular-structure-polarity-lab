@@ -27,7 +27,7 @@ The `dist/` folder is a static site you can host or embed.
 | Parameter | Values | Purpose |
 |-----------|--------|---------|
 | `molecule` | `h2`, `cl2`, `o2`, `hcl`, `hf`, `co2`, `becl2`, `bf3`, `ch4`, `nh3`, `h2o`, `ch3cl`, `pcl5`, `sf6` | Starting molecule |
-| `mode` | `geometry`, `bonds`, `polarity`, `explore` | Which controls / overlays are emphasized |
+| `mode` | `geometry`, `bonds`, `polarity` | Which controls / overlays are emphasized |
 | `embed` | `1` | Compact chrome for iframe lessons |
 
 Examples:

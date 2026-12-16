@@ -662,13 +662,18 @@ export class MoleculeScene {
         selectable &&
         selectedSide === side &&
         selectedAtom === atom.index
+      // Builder: quiet ring on the Add attachment point when it isn’t selected
+      const isAddCenter =
+        state.mode === 'builder' &&
+        atom.index === resolved.def.centralAtom &&
+        !selected
       const mat = new THREE.MeshStandardMaterial({
         color,
         metalness: 0,
         roughness: 0.88,
         flatShading: false,
-        emissive: selected ? 0x1a7a6d : color,
-        emissiveIntensity: selected ? 0.22 : 0.04,
+        emissive: selected ? 0x1a7a6d : isAddCenter ? 0x0e5c52 : color,
+        emissiveIntensity: selected ? 0.22 : isAddCenter ? 0.12 : 0.04,
       })
       const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 48, 36), mat)
       mesh.position.copy(posOf(atom.position))
@@ -694,6 +699,18 @@ export class MoleculeScene {
           }),
         )
         mesh.add(halo)
+      } else if (isAddCenter) {
+        const halo = new THREE.Mesh(
+          new THREE.SphereGeometry(radius * 1.14, 36, 28),
+          new THREE.MeshBasicMaterial({
+            color: 0xffd166,
+            transparent: true,
+            opacity: 0.14,
+            side: THREE.BackSide,
+            depthWrite: false,
+          }),
+        )
+        mesh.add(halo)
       }
 
       const label = document.createElement('div')
@@ -711,6 +728,7 @@ export class MoleculeScene {
         label.textContent = symbol
       }
       if (selected) label.classList.add('selected')
+      else if (isAddCenter) label.classList.add('add-center')
       const labelObj = new CSS2DObject(label)
       labelObj.position.set(0, radius + 0.12, 0)
       mesh.add(labelObj)

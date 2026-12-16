@@ -77,7 +77,6 @@ const MODE_LABELS: Record<LabMode, string> = {
   geometry: 'Geometry',
   bonds: 'Bonds',
   polarity: 'Polarity',
-  explore: 'Explore',
   induced: 'Intermolecular Force Visualizer',
   builder: 'Molecule Builder',
 }
@@ -92,26 +91,26 @@ const TOP_TAB_LABELS: Record<TopTab, string> = {
 
 const OVERLAY_META: { key: keyof OverlayState; label: string; modes: LabMode[] }[] =
   [
-    { key: 'bondAngles', label: 'Bond angles', modes: ['geometry', 'explore', 'builder'] },
+    { key: 'bondAngles', label: 'Bond angles', modes: ['geometry', 'builder'] },
     {
       key: 'lonePairs',
       label: 'Lone pairs',
-      modes: ['geometry', 'explore', 'polarity', 'induced', 'builder'],
+      modes: ['geometry', 'polarity', 'induced', 'builder'],
     },
     {
       key: 'bondLengths',
       label: 'Bond lengths',
-      modes: ['bonds', 'explore', 'builder'],
+      modes: ['bonds', 'builder'],
     },
     {
       key: 'enColors',
       label: 'EN coloring',
-      modes: ['polarity', 'explore', 'induced', 'builder'],
+      modes: ['polarity', 'induced', 'builder'],
     },
     {
       key: 'netDipole',
       label: 'Net dipole',
-      modes: ['polarity', 'explore', 'induced', 'builder'],
+      modes: ['polarity', 'induced', 'builder'],
     },
   ]
 
@@ -124,7 +123,7 @@ const TOOL_META: { id: BuilderTool; label: string; hint: string }[] = [
   {
     id: 'bond',
     label: 'Bond',
-    hint: 'Click an atom to bond it to the selected atom',
+    hint: 'Click an atom to bond it to the selection · Esc or click Bond again to cancel',
   },
   {
     id: 'delete',
@@ -902,20 +901,18 @@ export function bindControls(
     if (builder) {
       const tool = TOOL_META.find((t) => t.id === state.builder.tool)
       hint.textContent = `${tool?.hint ?? ''} · Drag to rotate · Scroll to zoom`
+    } else if (induced) {
+      hint.textContent =
+        'Drag a molecule to rotate (Shift-drag to roll) · Scroll to zoom · Click an atom to select'
     } else {
       hint.textContent =
         'Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect'
     }
 
-    const showGeometry =
-      state.mode === 'geometry' || state.mode === 'explore' || builder
-    const showBonds =
-      state.mode === 'bonds' || state.mode === 'explore' || builder
+    const showGeometry = state.mode === 'geometry' || builder
+    const showBonds = state.mode === 'bonds' || builder
     const showPolarity =
-      state.mode === 'polarity' ||
-      state.mode === 'explore' ||
-      state.mode === 'induced' ||
-      builder
+      state.mode === 'polarity' || state.mode === 'induced' || builder
 
     const selectedSource =
       state.selectedSide === 'B' && resolvedB
@@ -957,14 +954,15 @@ export function bindControls(
       const centralIdx = state.builder.centralAtom
       const centralAtom = state.builder.atoms[centralIdx] ?? null
       const hasCentral = centralAtom !== null
-      const selectedIdx =
+      const hasSelection =
         hasCentral &&
         state.selectedSide === 'A' &&
         state.selectedAtom !== null &&
         state.selectedAtom < state.builder.atoms.length
-          ? state.selectedAtom
-          : centralIdx
-      const selectedAtom = state.builder.atoms[selectedIdx] ?? null
+      const selectedIdx = hasSelection ? state.selectedAtom! : centralIdx
+      const selectedAtom = hasSelection
+        ? state.builder.atoms[selectedIdx] ?? null
+        : null
       const addParent = hasCentral ? centralIdx : 0
       const canAdd =
         !hasCentral ||
@@ -977,20 +975,17 @@ export function bindControls(
       const neededH = hasCentral ? totalNeededHydrogens(state.builder) : 0
       const activePaletteEl = state.builder.paletteElement
       const canReplace =
-        hasCentral &&
+        hasSelection &&
         selectedAtom !== null &&
         canReplaceAtom(state.builder, selectedIdx, activePaletteEl)
-      const replaceTitle = !hasCentral
+      const replaceTitle = !hasSelection
         ? 'Select an atom to replace'
         : selectedAtom?.element === activePaletteEl
           ? `Selected atom is already ${activePaletteEl}`
           : !canReplace
             ? `Cannot replace with ${activePaletteEl} — too many bonds for that element`
             : `Change selected ${selectedAtom?.element ?? 'atom'} to ${activePaletteEl}`
-      const bondFromReady =
-        state.builder.tool === 'bond' &&
-        state.selectedSide === 'A' &&
-        state.selectedAtom !== null
+      const bondFromReady = state.builder.tool === 'bond' && hasSelection
       left.innerHTML = `
         <section class="control-block">
           <h2>Build</h2>
@@ -999,9 +994,9 @@ export function bindControls(
               ? 'Pick an element below and click Add to place the central atom.'
               : state.builder.tool === 'bond'
                 ? bondFromReady
-                  ? `Bond mode: click a second atom to connect it to ${selectedAtom?.element ?? 'the selection'} (bond order ${state.builder.bondOrder}).`
-                  : 'Bond mode: click the first atom, then the second atom to connect them.'
-                : 'Add grows from the central atom. Replace swaps the selected atom.'
+                  ? `Click an atom to bond it to selected ${selectedAtom?.element ?? 'atom'} (order ${state.builder.bondOrder}). Esc or click Bond again to cancel.`
+                  : 'Select an atom first, then click another to bond them. Esc or click Bond again to cancel.'
+                : 'Add grows from the highlighted central atom. Replace swaps the selected atom.'
           }</p>
           ${paletteHtml(activePaletteEl)}
           <div class="builder-add-row ${hasCentral ? 'has-bonds' : ''}">
@@ -1030,8 +1025,16 @@ export function bindControls(
             <div class="builder-tools-3">
               <button type="button" class="tool-btn ${state.builder.tool === 'bond' ? 'active' : ''}"
                 data-builder-tool="bond"
-                title="Bond two existing atoms"
-                ${hasCentral ? '' : 'disabled'}>Bond</button>
+                title="${
+                  state.builder.tool === 'bond'
+                    ? 'Exit Bond mode'
+                    : !hasSelection
+                      ? 'Select an atom first'
+                      : 'Bond another atom to the selection'
+                }"
+                ${
+                  state.builder.tool === 'bond' || hasSelection ? '' : 'disabled'
+                }>Bond</button>
               <button type="button" class="tool-btn" data-builder-fill-h
                 title="Saturate open valences with hydrogens"
                 ${neededH > 0 ? '' : 'disabled'}>Fill H${neededH > 0 ? ` (+${neededH})` : ''}</button>
@@ -1060,8 +1063,8 @@ export function bindControls(
             <div class="builder-tools-2">
               <button type="button" class="tool-btn danger-btn"
                 data-builder-delete-selected
-                title="Delete the selected atom and its disconnected substituents"
-                ${hasCentral ? '' : 'disabled'}>Delete ${selectedAtom ? selectedAtom.element : 'atom'}</button>
+                title="${hasSelection ? 'Delete the selected atom and its disconnected substituents' : 'Select an atom to delete'}"
+                ${hasSelection ? '' : 'disabled'}>Delete ${selectedAtom ? selectedAtom.element : 'atom'}</button>
               <button type="button" class="tool-btn danger-btn builder-icon-btn"
                 data-builder-clear
                 title="Remove every atom and start over"
@@ -1250,7 +1253,7 @@ export function bindControls(
               stericInfo
                 ? `
             <div><dt>Hybridization (central atom)</dt><dd><span class="hybrid-badge">${stericInfo.hybridization}</span></dd></div>
-            <div><dt>Steric domains</dt><dd>${stericInfo.steric} <span class="steric-detail">(${stericInfo.bonded} bond + ${stericInfo.lonePairs} lone)</span></dd></div>`
+            <div><dt>Steric domains</dt><dd class="steric-domains">${stericInfo.steric}&nbsp;<span class="steric-detail">(${stericInfo.bonded} bond${stericInfo.bonded === 1 ? '' : 's'} + ${stericInfo.lonePairs} LP)</span></dd></div>`
                 : ''
             }
           `
