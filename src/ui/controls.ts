@@ -11,7 +11,11 @@ import {
   type BuilderPaletteTarget,
   type BuilderTool,
 } from '../model/builder'
-import { stericSummary, suggestVsepr } from '../model/builderSmart'
+import {
+  stericSummary,
+  suggestVsepr,
+  suggestVseprForResolved,
+} from '../model/builderSmart'
 import {
   formalChargeForAtom,
   formalCharges,
@@ -19,7 +23,11 @@ import {
 } from '../model/formalCharge'
 import { renderLewisSvg } from './lewisSvg'
 import type { ResolvedMolecule } from '../model/geometry'
-import { formatAngleList, measuredAngles } from '../model/geometry'
+import {
+  formatAngleList,
+  geometryFocusAtom,
+  measuredAngles,
+} from '../model/geometry'
 import type { InteractionResult } from '../model/interaction'
 import type { PolarityResult } from '../model/polarity'
 import {
@@ -228,21 +236,7 @@ function distinctBondLengthLines(resolved: ResolvedMolecule): string[] {
   return lines
 }
 
-function centralStericInfo(resolved: ResolvedMolecule): {
-  steric: number
-  bonded: number
-  lonePairs: number
-  hybridization: string
-} | null {
-  if (resolved.atoms.length < 3) return null
-  const centerIdx = resolved.def.centralAtom
-  const center = resolved.atoms[centerIdx]
-  if (!center) return null
-  const bonded = resolved.bonds.filter(
-    (b) => b.a === centerIdx || b.b === centerIdx,
-  ).length
-  const lonePairs = center.lonePairs
-  const steric = bonded + lonePairs
+function hybridizationForSteric(steric: number): string | null {
   const hybridMap: Record<number, string> = {
     2: 'sp',
     3: 'sp²',
@@ -250,9 +244,7 @@ function centralStericInfo(resolved: ResolvedMolecule): {
     5: 'sp³d',
     6: 'sp³d²',
   }
-  const hybridization = hybridMap[steric]
-  if (!hybridization) return null
-  return { steric, bonded, lonePairs, hybridization }
+  return hybridMap[steric] ?? null
 }
 
 function orientCard(
@@ -922,9 +914,29 @@ export function bindControls(
       state.selectedAtom !== null
         ? selectedSource.atoms[state.selectedAtom] ?? null
         : null
-    const angles = measuredAngles(resolved)
+    const focusAtomIdx =
+      !induced && !builder
+        ? geometryFocusAtom(
+            resolved,
+            state.selectedSide === 'A' ? state.selectedAtom : null,
+          )
+        : resolved.def.centralAtom
+    const focusVsepr =
+      !induced && !builder
+        ? suggestVseprForResolved(resolved, focusAtomIdx)
+        : null
+    const focusAtom = resolved.atoms.find((a) => a.index === focusAtomIdx)
+    const angles = measuredAngles(resolved, focusAtomIdx)
     const molB = MOLECULES.find((m) => m.id === state.moleculeBId)
-    const vsepr = builder ? suggestVsepr(state.builder) : null
+    const vsepr = builder
+      ? suggestVsepr(
+          state.builder,
+          state.selectedAtom !== null &&
+            state.selectedAtom < state.builder.atoms.length
+            ? state.selectedAtom
+            : state.builder.centralAtom,
+        )
+      : null
     const customOpt = state.customMolecule
       ? {
           formula: state.customMolecule.formula,
@@ -1204,16 +1216,28 @@ export function bindControls(
         `
         : ''
 
+    const hbondDistLabel = interaction?.hydrogenBonds.length
+      ? interaction.hydrogenBonds
+          .map((hb) => `${hb.distance.toFixed(1)} Å`)
+          .join(', ')
+      : ''
     const hbondCallout =
       induced && interaction
         ? `
       <div id="inspect-hbond" class="hbond-callout" ${interaction.hydrogenBonds.length ? '' : 'hidden'}>
-        <strong class="hbond-title">Hydrogen bonding (<span id="inspect-hbond-dist">${interaction.hydrogenBonds[0] ? `${interaction.hydrogenBonds[0].distance.toFixed(1)} Å` : ''}</span>)</strong>
+        <strong class="hbond-title">Hydrogen bonding (<span id="inspect-hbond-dist">${hbondDistLabel}</span>)</strong>
         <p>An H on N, O, or F strongly attracts a lone pair on a nearby N, O, or F, making it stronger than regular dipole attractions.</p>
       </div>`
         : ''
 
-    const stericInfo = !induced && !builder ? centralStericInfo(resolved) : null
+    const focusHybrid = focusVsepr
+      ? hybridizationForSteric(focusVsepr.stericNumber)
+      : null
+    const focusLabel = focusAtom
+      ? state.selectedSide === 'A' && state.selectedAtom === focusAtomIdx
+        ? focusAtom.element
+        : `${focusAtom.element} (central)`
+      : 'central'
 
     right.innerHTML = `
       ${
@@ -1247,20 +1271,20 @@ export function bindControls(
             <div><dt>Bonds</dt><dd>${state.builder.bonds.length}</dd></div>
           `
               : `
-            <div><dt>Electron geometry</dt><dd>${def.electronGeometry}</dd></div>
-            <div><dt>Molecular geometry</dt><dd>${def.molecularGeometry}</dd></div>
+            <div><dt>Electron geometry</dt><dd>${focusVsepr?.electronGeometry ?? def.electronGeometry}</dd></div>
+            <div><dt>Molecular geometry</dt><dd>${focusVsepr?.molecularGeometry ?? def.molecularGeometry}</dd></div>
             ${
-              stericInfo
+              focusHybrid && focusVsepr
                 ? `
-            <div><dt>Hybridization (central atom)</dt><dd><span class="hybrid-badge">${stericInfo.hybridization}</span></dd></div>
-            <div><dt>Steric domains</dt><dd class="steric-domains">${stericInfo.steric}&nbsp;<span class="steric-detail">(${stericInfo.bonded} bond${stericInfo.bonded === 1 ? '' : 's'} + ${stericInfo.lonePairs} LP)</span></dd></div>`
+            <div><dt>Hybridization (${focusLabel})</dt><dd><span class="hybrid-badge">${focusHybrid}</span></dd></div>
+            <div><dt>Steric domains</dt><dd class="steric-domains">${focusVsepr.stericNumber}&nbsp;<span class="steric-detail">(${focusVsepr.bondedAtoms} bond${focusVsepr.bondedAtoms === 1 ? '' : 's'} + ${focusVsepr.lonePairs} LP)</span></dd></div>`
                 : ''
             }
           `
           }
           ${
-            showGeometry && !builder && resolved.atoms.length >= 3
-              ? `<div><dt>Bond angles</dt><dd>${formatAngleList(def.bondAngles.length ? def.bondAngles : angles)}</dd></div>`
+            showGeometry && !builder && angles.length > 0
+              ? `<div><dt>Bond angles${focusAtom && resolved.atoms.length >= 3 ? ` at ${focusLabel}` : ''}</dt><dd>${formatAngleList(angles)}</dd></div>`
               : ''
           }
           ${

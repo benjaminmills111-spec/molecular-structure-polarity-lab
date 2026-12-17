@@ -16,6 +16,15 @@ const H = 180
 const CX = W / 2
 const CY = H / 2
 
+/** Minimum bond length in Lewis SVG units. */
+const BOND_STEP = 64
+/** Minimum center-to-center gap between sibling atoms — grow radius instead of bunching. */
+const MIN_SIBLING_SEP = 52
+/** Extra clearance when seating hydrogens so Fill H cannot crush the skeleton. */
+const MIN_H_SEP = 44
+/** Slightly shorter than heavy bonds — keeps methyl/methylene fans tidy. */
+const H_BOND = 56
+
 function deg(d: number): number {
   return (d * Math.PI) / 180
 }
@@ -25,20 +34,61 @@ function normAngle(a: number): number {
   return ((a % twoPi) + twoPi) % twoPi
 }
 
-/** Standard 2D angles (radians, SVG y-down) for N substituents around a central atom. */
+/**
+ * Bond length long enough that consecutive angles stay at least MIN_SIBLING_SEP apart.
+ * Crowded wedges expand outward instead of overlapping.
+ */
+function radiusForAngles(angles: number[]): number {
+  if (angles.length <= 1) return BOND_STEP
+  let minGap = Infinity
+  const sorted = [...angles].map(normAngle).sort((a, b) => a - b)
+  for (let i = 0; i < sorted.length; i++) {
+    let gap = sorted[(i + 1) % sorted.length] - sorted[i]
+    if (gap <= 0) gap += Math.PI * 2
+    minGap = Math.min(minGap, gap)
+  }
+  if (!Number.isFinite(minGap) || minGap < 1e-3) return BOND_STEP * 1.6
+  const need = MIN_SIBLING_SEP / (2 * Math.sin(minGap / 2))
+  return Math.max(BOND_STEP, need)
+}
+
+/**
+ * Standard textbook angles for N ligands around one central atom.
+ * Keeps common shapes (bent, trigonal, tetrahedral drawing) simple.
+ */
 function ligandAngles(count: number, centralLonePairs: number): number[] {
+  if (count <= 0) return []
   if (count === 1) return [0]
   if (count === 2) {
-    // Bent molecules (e.g. H2O) angle substituents downward so lone pairs sit cleanly on top
-    return centralLonePairs > 0 ? [deg(32), deg(148)] : [deg(180), 0]
+    return centralLonePairs > 0 ? [deg(35), deg(145)] : [deg(180), 0]
   }
   if (count === 3) return [deg(-90), deg(30), deg(150)]
   if (count === 4) return [deg(-90), 0, deg(90), deg(180)]
+  if (count === 5) {
+    return [deg(-90), deg(-18), deg(54), deg(126), deg(198)]
+  }
   const out: number[] = []
   for (let i = 0; i < count; i++) {
     out.push(deg(-90) + (i * Math.PI * 2) / count)
   }
   return out
+}
+
+/**
+ * Even angles for children ahead of a parent bond (simple chain / branch drawing).
+ * Wider wedges for more children so the diagram spreads instead of packing.
+ */
+function forwardChildAngles(forward: number, count: number): number[] {
+  if (count <= 0) return []
+  if (count === 1) return [forward]
+  if (count === 2) return [forward - deg(60), forward + deg(60)]
+  if (count === 3) return [forward - deg(75), forward, forward + deg(75)]
+  // Open the wedge as branching grows so siblings can sit at BOND_STEP without colliding.
+  const half = deg(Math.min(120, 35 + 18 * (count - 2)))
+  return Array.from(
+    { length: count },
+    (_, i) => forward - half + (2 * half * i) / (count - 1),
+  )
 }
 
 /** Fixed upper-right angle for formal charges (SVG y-down). */
@@ -47,14 +97,8 @@ const LP_DOT_DIST = 17
 const LP_DOT_SEP = 3.2
 const LP_DOT_R = 2.2
 const FC_BASE_DIST = 15.5
-/** Half-extent of FC glyph incl. stroke — keep clear of LP dots. */
 const FC_PAD = 9
 
-/**
- * Keep FC at a stable upper-right angle. Only if a lone-pair dot would
- * overlap the mark, push it outward just far enough to clear (plus a
- * small breathing gap).
- */
 function formalChargeDistance(lonePairDirs: number[]): number {
   if (!lonePairDirs.length) return FC_BASE_DIST
 
@@ -67,12 +111,12 @@ function formalChargeDistance(lonePairDirs: number[]): number {
     dots.push({ x: mx + tx, y: my + ty }, { x: mx - tx, y: my - ty })
   }
 
-  const overlaps = (dist: number) => {
-    const fx = Math.cos(FORMAL_CHARGE_ANGLE) * dist
-    const fy = Math.sin(FORMAL_CHARGE_ANGLE) * dist
+  const overlaps = (d: number) => {
+    const fx = Math.cos(FORMAL_CHARGE_ANGLE) * d
+    const fy = Math.sin(FORMAL_CHARGE_ANGLE) * d
     const minGap = LP_DOT_R + FC_PAD
-    for (const d of dots) {
-      if (Math.hypot(fx - d.x, fy - d.y) < minGap) return true
+    for (const p of dots) {
+      if (Math.hypot(fx - p.x, fy - p.y) < minGap) return true
     }
     return false
   }
@@ -91,8 +135,7 @@ function lonePairAngles(
 ): number[] {
   if (lpCount <= 0) return []
   if (neighborPositions.length === 0) {
-    const base = [deg(-90), 0, deg(90), deg(180)]
-    return base.slice(0, lpCount)
+    return [deg(-90), 0, deg(90), deg(180)].slice(0, lpCount)
   }
   if (neighborPositions.length === 1) {
     const bondAngle = Math.atan2(
@@ -102,11 +145,9 @@ function lonePairAngles(
     const away = bondAngle + Math.PI
     if (lpCount === 1) return [away]
     if (lpCount === 2) return [away - deg(55), away + deg(55)]
-    // 3 lone pairs (halogens): outer face + both perpendicular sides
     return [away, away - deg(90), away + deg(90)]
   }
 
-  // Multiple bonds: sort bond angles and place lone pairs in the widest open gaps
   const sorted = neighborPositions
     .map((p) => normAngle(Math.atan2(p.y - atomPos.y, p.x - atomPos.x)))
     .sort((a, b) => a - b)
@@ -120,7 +161,6 @@ function lonePairAngles(
   gaps.sort((a, b) => b.span - a.span)
 
   const result: number[] = []
-  // If the widest gap is much larger (e.g. bent H2O with 2 lone pairs on top), distribute inside it
   if (gaps[0].span >= deg(140) && lpCount >= 2) {
     for (let i = 0; i < lpCount; i++) {
       const frac = (i + 1) / (lpCount + 1)
@@ -143,7 +183,7 @@ function escapeXml(s: string): string {
     .replace(/>/g, '&gt;')
 }
 
-/** Fit current positions into an expandable scrollable viewBox centered on the content. */
+/** Center content in an expandable viewBox (scroll when large — never shrink atoms). */
 function fitPositions(pos: Map<number, Pt>): { svgW: number; svgH: number } {
   let minX = Infinity
   let maxX = -Infinity
@@ -155,11 +195,9 @@ function fitPositions(pos: Map<number, Pt>): { svgW: number; svgH: number } {
     minY = Math.min(minY, p.y)
     maxY = Math.max(maxY, p.y)
   }
-  const pad = 34
-  const spanX = Math.max(1, maxX - minX)
-  const spanY = Math.max(1, maxY - minY)
-  const svgW = Math.max(W, Math.ceil(spanX + pad * 2))
-  const svgH = Math.max(H, Math.ceil(spanY + pad * 2))
+  const pad = 40
+  const svgW = Math.max(W, Math.ceil(maxX - minX + pad * 2))
+  const svgH = Math.max(H, Math.ceil(maxY - minY + pad * 2))
   const midX = (minX + maxX) / 2
   const midY = (minY + maxY) / 2
   for (const [idx, p] of pos.entries()) {
@@ -171,9 +209,213 @@ function fitPositions(pos: Map<number, Pt>): { svgW: number; svgH: number } {
   return { svgW, svgH }
 }
 
+function isHydrogen(el: string): boolean {
+  return el === 'H'
+}
+
+function buildAdj(
+  atomIndices: Iterable<number>,
+  bonds: ResolvedMolecule['bonds'],
+  allow: Set<number>,
+): Map<number, number[]> {
+  const adj = new Map<number, number[]>()
+  for (const idx of atomIndices) adj.set(idx, [])
+  for (const b of bonds) {
+    if (!allow.has(b.a) || !allow.has(b.b)) continue
+    adj.get(b.a)?.push(b.b)
+    adj.get(b.b)?.push(b.a)
+  }
+  return adj
+}
+
 /**
- * Place all heavy-atom rings (fused / spiro / separate) as regular polygons,
- * then attach remaining atoms (H, side chains) radially outside the framework.
+ * Seat hydrogens with textbook local geometry around the heavy skeleton.
+ * Methyl = fan opposite the bond; methylene = one H in each side gap.
+ */
+function placeHydrogens(
+  atoms: ResolvedMolecule['atoms'],
+  bonds: ResolvedMolecule['bonds'],
+  pos: Map<number, Pt>,
+): void {
+  const byParent = new Map<number, number[]>()
+  for (const a of atoms) {
+    if (!isHydrogen(a.element) || pos.has(a.index)) continue
+    let parent = -1
+    for (const b of bonds) {
+      if (b.a === a.index) {
+        parent = b.b
+        break
+      }
+      if (b.b === a.index) {
+        parent = b.a
+        break
+      }
+    }
+    if (parent < 0 || !pos.has(parent)) continue
+    const list = byParent.get(parent) ?? []
+    list.push(a.index)
+    byParent.set(parent, list)
+  }
+
+  const atomByIndex = new Map(atoms.map((a) => [a.index, a]))
+  const overlaps = (pt: Pt, parent: number, ignore: Set<number>) => {
+    for (const [idx, q] of pos) {
+      if (idx === parent || ignore.has(idx)) continue
+      if (Math.hypot(pt.x - q.x, pt.y - q.y) < MIN_H_SEP) return true
+    }
+    return false
+  }
+
+  const parents = [...byParent.keys()].sort((a, b) => {
+    const da = byParent.get(a)?.length ?? 0
+    const db = byParent.get(b)?.length ?? 0
+    return db - da || a - b
+  })
+
+  for (const parent of parents) {
+    const hydrogens = byParent.get(parent)!
+    const pp = pos.get(parent)!
+    const parentAtom = atomByIndex.get(parent)
+    const occupied: number[] = []
+    for (const b of bonds) {
+      const other = b.a === parent ? b.b : b.b === parent ? b.a : -1
+      if (other < 0 || hydrogens.includes(other)) continue
+      const op = pos.get(other)
+      if (!op) continue
+      occupied.push(Math.atan2(op.y - pp.y, op.x - pp.x))
+    }
+
+    const hAngles = hydrogenAngles(
+      occupied,
+      hydrogens.length,
+      parentAtom?.lonePairs ?? 0,
+    )
+    const reach = Math.max(H_BOND, radiusForAngles([...occupied, ...hAngles]))
+    const placedH = new Set<number>()
+
+    hydrogens.forEach((hIdx, i) => {
+      let ang = hAngles[i] ?? i * ((Math.PI * 2) / hydrogens.length)
+      let r = reach
+      let pt = { x: pp.x + Math.cos(ang) * r, y: pp.y + Math.sin(ang) * r }
+
+      if (overlaps(pt, parent, placedH)) {
+        // Rotate first; only lengthen a little — avoids stretched weird bonds.
+        const tryAngles = [
+          ang,
+          ang - deg(12),
+          ang + deg(12),
+          ang - deg(22),
+          ang + deg(22),
+          ang - deg(34),
+          ang + deg(34),
+        ]
+        let resolved = false
+        for (const a of tryAngles) {
+          const cand = {
+            x: pp.x + Math.cos(a) * r,
+            y: pp.y + Math.sin(a) * r,
+          }
+          if (!overlaps(cand, parent, placedH)) {
+            ang = a
+            pt = cand
+            resolved = true
+            break
+          }
+        }
+        if (!resolved) {
+          for (let step = 0; step < 4; step++) {
+            r += 10
+            pt = { x: pp.x + Math.cos(ang) * r, y: pp.y + Math.sin(ang) * r }
+            if (!overlaps(pt, parent, placedH)) break
+          }
+        }
+      }
+
+      pos.set(hIdx, pt)
+      placedH.add(hIdx)
+    })
+  }
+}
+
+/** Open wedges between already-placed (heavy) neighbor directions. */
+function angularGaps(
+  occupied: number[],
+): { start: number; span: number; mid: number }[] {
+  if (!occupied.length) {
+    return [{ start: -Math.PI / 2, span: Math.PI * 2, mid: 0 }]
+  }
+  const sorted = occupied.map(normAngle).sort((a, b) => a - b)
+  const gaps: { start: number; span: number; mid: number }[] = []
+  for (let i = 0; i < sorted.length; i++) {
+    const a = sorted[i]
+    const b = i + 1 < sorted.length ? sorted[i + 1] : sorted[0] + Math.PI * 2
+    const span = b - a
+    gaps.push({ start: a, span, mid: a + span / 2 })
+  }
+  return gaps.sort((a, b) => b.span - a.span)
+}
+
+/**
+ * Textbook H directions from heavy-neighbor angles.
+ * Methylene gets one H per side gap; methyl fans opposite the single bond.
+ */
+function hydrogenAngles(
+  occupied: number[],
+  count: number,
+  centralLonePairs = 0,
+): number[] {
+  if (count <= 0) return []
+  if (occupied.length === 0) return ligandAngles(count, centralLonePairs)
+
+  // Terminal (–CH3 / –OH / –NH2…): fan opposite the heavy bond.
+  if (occupied.length === 1) {
+    const away = occupied[0] + Math.PI
+    if (count === 1) return [away]
+    if (count === 2) {
+      const half = centralLonePairs > 0 ? deg(55) : deg(52)
+      return [away - half, away + half]
+    }
+    if (count === 3) return [away - deg(70), away, away + deg(70)]
+    const margin = deg(28)
+    const start = occupied[0] + margin
+    const open = Math.PI * 2 - 2 * margin
+    return Array.from(
+      { length: count },
+      (_, i) => start + (open * (i + 1)) / (count + 1),
+    )
+  }
+
+  const gaps = angularGaps(occupied)
+  if (count === 1) return [gaps[0].mid]
+
+  // One H per largest gap first (methylene = up + down), then subdivide.
+  const alloc = gaps.map(() => 0)
+  for (let left = count; left > 0; left--) {
+    let best = 0
+    for (let i = 1; i < gaps.length; i++) {
+      const score = (idx: number) =>
+        gaps[idx].span / (alloc[idx] + 1) +
+        (alloc[idx] === 0 ? gaps[idx].span * 0.01 : 0)
+      if (score(i) > score(best)) best = i
+    }
+    alloc[best]++
+  }
+
+  const slots: number[] = []
+  for (let gi = 0; gi < gaps.length; gi++) {
+    const n = alloc[gi]
+    if (!n) continue
+    const g = gaps[gi]
+    for (let k = 0; k < n; k++) {
+      slots.push(g.start + (g.span * (k + 1)) / (n + 1))
+    }
+  }
+  return slots
+}
+
+/**
+ * Place heavy-atom rings as regular polygons, then attach heavy side chains with
+ * simple forward wedges (hydrogens are seated afterward).
  */
 function layoutCyclic(
   atoms: ResolvedMolecule['atoms'],
@@ -181,29 +423,18 @@ function layoutCyclic(
   rings: number[][],
   pos: Map<number, Pt>,
 ): void {
-  const step = 40
   const ringSet = ringAtomSet(rings)
+  const heavy = new Set(
+    atoms.filter((a) => !isHydrogen(a.element)).map((a) => a.index),
+  )
+  const adj = buildAdj(heavy, bonds, heavy)
 
-  const adj = new Map<number, number[]>()
-  for (const a of atoms) adj.set(a.index, [])
-  for (const b of bonds) {
-    adj.get(b.a)?.push(b.b)
-    adj.get(b.b)?.push(b.a)
-  }
-
-  // Scale 3D unit-ish ring layout into Lewis SVG coordinates
   const ringPos = placeAllHeavyRings(
     rings,
-    (a, b) => {
-      void a
-      void b
-      return 1.4
-    },
+    () => 1.4,
     { adj },
   )
-  // Typical single-ring radius in Lewis space ~60; placeAllHeavyRings uses
-  // edgeLen/(2sin(π/n)) with edgeLen≈1.4 → scale up to match prior look.
-  const scale = 60 / (1.4 / (2 * Math.sin(Math.PI / 6)))
+  const scale = BOND_STEP / 1.4
   for (const [idx, p] of ringPos) {
     pos.set(idx, { x: p[0] * scale, y: p[1] * scale })
   }
@@ -225,42 +456,80 @@ function layoutCyclic(
     if (!children.length) continue
 
     const radial = parentAngle.get(cur) ?? Math.atan2(cp.y, cp.x)
-    let childAngles: number[]
-    if (ringSet.has(cur)) {
-      if (children.length === 1) {
-        childAngles = [radial]
-      } else if (children.length === 2) {
-        childAngles = [radial - deg(32), radial + deg(32)]
-      } else {
-        const spread = deg(Math.min(140, 40 * (children.length - 1)))
-        childAngles = children.map(
-          (_, i) =>
-            radial - spread / 2 + (spread * i) / (children.length - 1),
-        )
-      }
-    } else {
-      const forward = radial
-      if (children.length === 1) {
-        childAngles = [forward]
-      } else if (children.length === 2) {
-        childAngles = [forward - deg(55), forward + deg(55)]
-      } else {
-        const spread = deg(160)
-        childAngles = children.map(
-          (_, i) =>
-            forward - spread / 2 + (spread * i) / (children.length - 1),
-        )
-      }
-    }
+    const childAngles = forwardChildAngles(radial, children.length)
+    const reach = radiusForAngles(childAngles)
 
     children.forEach((child, i) => {
       visited.add(child)
       const ang = childAngles[i] ?? radial
       pos.set(child, {
-        x: cp.x + Math.cos(ang) * step,
-        y: cp.y + Math.sin(ang) * step,
+        x: cp.x + Math.cos(ang) * reach,
+        y: cp.y + Math.sin(ang) * reach,
       })
       parentAngle.set(child, ang)
+      queue.push(child)
+    })
+  }
+}
+
+/**
+ * Simple BFS tree over heavy atoms only: even angles around the root, then
+ * even forward wedges. Hydrogens are attached afterward in open gaps.
+ */
+function layoutTree(
+  atoms: ResolvedMolecule['atoms'],
+  bonds: ResolvedMolecule['bonds'],
+  rootIdx: number,
+  pos: Map<number, Pt>,
+): void {
+  const heavy = new Set(
+    atoms.filter((a) => !isHydrogen(a.element)).map((a) => a.index),
+  )
+  if (!heavy.has(rootIdx)) {
+    // All-hydrogen edge case — fall back to full graph.
+    heavy.clear()
+    for (const a of atoms) heavy.add(a.index)
+  }
+  const adj = buildAdj(heavy, bonds, heavy)
+
+  const rootAtom = atoms.find((a) => a.index === rootIdx)
+  pos.set(rootIdx, { x: 0, y: 0 })
+  const parentOf = new Map<number, number>()
+  const queue = [rootIdx]
+  const visited = new Set<number>([rootIdx])
+
+  const degOf = (idx: number) => (adj.get(idx) ?? []).length
+  const sortKids = (kids: number[]) =>
+    [...kids].sort((a, b) => degOf(b) - degOf(a) || a - b)
+
+  while (queue.length) {
+    const cur = queue.shift()!
+    const cp = pos.get(cur)!
+    const children = sortKids(
+      (adj.get(cur) ?? []).filter((nb) => !visited.has(nb)),
+    )
+    if (!children.length) continue
+
+    let childAngles: number[]
+    if (cur === rootIdx) {
+      childAngles = ligandAngles(children.length, rootAtom?.lonePairs ?? 0)
+    } else {
+      const parent = parentOf.get(cur)!
+      const pp = pos.get(parent)!
+      const back = Math.atan2(pp.y - cp.y, pp.x - cp.x)
+      const forward = back + Math.PI
+      childAngles = forwardChildAngles(forward, children.length)
+    }
+    const reach = radiusForAngles(childAngles)
+
+    children.forEach((child, i) => {
+      visited.add(child)
+      parentOf.set(child, cur)
+      const ang = childAngles[i] ?? 0
+      pos.set(child, {
+        x: cp.x + Math.cos(ang) * reach,
+        y: cp.y + Math.sin(ang) * reach,
+      })
       queue.push(child)
     })
   }
@@ -283,24 +552,34 @@ export function renderLewisSvg(
   const pos = new Map<number, Pt>()
   let svgW = W
   let svgH = H
-  // Pick a canonical, graph-intrinsic root (highest degree, non-H, lowest index)
-  // so selecting a different active central atom never flips the 2D Lewis layout.
+
+  // Stable root: highest heavy degree, prefer non-H, then lowest index
+  const heavyAtoms = atoms.filter((a) => !isHydrogen(a.element))
   const degree = new Map<number, number>()
   for (const a of atoms) degree.set(a.index, 0)
   for (const b of bonds) {
-    degree.set(b.a, (degree.get(b.a) ?? 0) + 1)
-    degree.set(b.b, (degree.get(b.b) ?? 0) + 1)
+    const aEl = atoms.find((x) => x.index === b.a)?.element
+    const bEl = atoms.find((x) => x.index === b.b)?.element
+    // Count heavy–heavy degree for root choice so Fill H does not distort the backbone.
+    if (aEl && bEl && !isHydrogen(aEl) && !isHydrogen(bEl)) {
+      degree.set(b.a, (degree.get(b.a) ?? 0) + 1)
+      degree.set(b.b, (degree.get(b.b) ?? 0) + 1)
+    }
   }
-  const centerIdx = [...atoms].sort((a, b) => {
+  // Fall back to total degree when there is no heavy–heavy bond (e.g. CH4, H2O).
+  if ([...degree.values()].every((d) => d === 0)) {
+    for (const b of bonds) {
+      degree.set(b.a, (degree.get(b.a) ?? 0) + 1)
+      degree.set(b.b, (degree.get(b.b) ?? 0) + 1)
+    }
+  }
+  const rootPool = heavyAtoms.length ? heavyAtoms : atoms
+  const centerIdx = [...rootPool].sort((a, b) => {
     const degDiff = (degree.get(b.index) ?? 0) - (degree.get(a.index) ?? 0)
     if (degDiff !== 0) return degDiff
-    const aH = a.element === 'H' ? 1 : 0
-    const bH = b.element === 'H' ? 1 : 0
-    if (aH !== bH) return aH - bH
     return a.index - b.index
   })[0].index
 
-  // findAllHeavyRings keys by array index; ResolvedMolecule bonds use atom.index.
   const maxIdx = atoms.reduce((m, a) => Math.max(m, a.index), 0)
   const denseAtoms = Array.from({ length: maxIdx + 1 }, () => ({ element: 'H' }))
   for (const a of atoms) denseAtoms[a.index] = { element: a.element }
@@ -309,110 +588,43 @@ export function renderLewisSvg(
   if (atoms.length === 1) {
     pos.set(atoms[0].index, { x: CX, y: CY })
   } else if (atoms.length === 2) {
-    pos.set(atoms[0].index, { x: CX - 42, y: CY })
-    pos.set(atoms[1].index, { x: CX + 42, y: CY })
+    const half = BOND_STEP / 2
+    pos.set(atoms[0].index, { x: CX - half, y: CY })
+    pos.set(atoms[1].index, { x: CX + half, y: CY })
   } else if (heavyRings.length > 0) {
     layoutCyclic(atoms, bonds, heavyRings, pos)
+    placeHydrogens(atoms, bonds, pos)
     ;({ svgW, svgH } = fitPositions(pos))
   } else {
-    const isMultiCenter = bonds.some((b) => b.a !== centerIdx && b.b !== centerIdx)
-    if (!isMultiCenter) {
+    const heavySet = new Set(heavyAtoms.map((a) => a.index))
+    const heavyBonds = bonds.filter((b) => heavySet.has(b.a) && heavySet.has(b.b))
+    const isHeavyStar =
+      heavyAtoms.length <= 1 ||
+      heavyBonds.every((b) => b.a === centerIdx || b.b === centerIdx)
+    if (isHeavyStar) {
       pos.set(centerIdx, { x: CX, y: CY })
       const centerAtom = atoms.find((a) => a.index === centerIdx)!
-      const others = atoms.filter((a) => a.index !== centerIdx)
-      const angles = ligandAngles(others.length, centerAtom.lonePairs)
-      const radius = others.length >= 5 ? 58 : 54
-      others.forEach((a, i) => {
-        const ang = angles[i] ?? (i * Math.PI * 2) / others.length
-        pos.set(a.index, {
-          x: CX + Math.cos(ang) * radius,
-          y: CY + Math.sin(ang) * radius,
-        })
-      })
-    } else {
-      // Multi-center BFS tree layout from centerIdx, then auto-fit into viewBox
-      const adj = new Map<number, number[]>()
-      for (const a of atoms) adj.set(a.index, [])
-      for (const b of bonds) {
-        adj.get(b.a)?.push(b.b)
-        adj.get(b.b)?.push(b.a)
-      }
-      pos.set(centerIdx, { x: 0, y: 0 })
-      const parentAngle = new Map<number, number>()
-      const queue = [centerIdx]
-      const visited = new Set<number>([centerIdx])
-      const step = 54
-
-      while (queue.length) {
-        const cur = queue.shift()!
-        const cp = pos.get(cur)!
-        const children = (adj.get(cur) ?? []).filter((nb) => !visited.has(nb))
-        if (!children.length) continue
-
-        let childAngles: number[]
-        const degOf = (idx: number) => (adj.get(idx) ?? []).length
-        if (cur === centerIdx) {
-          const ca = atoms.find((a) => a.index === cur)
-          // Place branching/heavy neighbors along the horizontal axis first so chains extend cleanly left/right
-          if (children.length <= 4) {
-            const ordered = [...children].sort((a, b) => degOf(b) - degOf(a))
-            children.splice(0, children.length, ...ordered)
-            const axes =
-              children.length === 2 && (ca?.lonePairs ?? 0) > 0
-                ? [deg(0), deg(180)]
-                : [deg(0), deg(180), deg(-90), deg(90)]
-            childAngles = children.map((_, i) => axes[i])
-          } else {
-            childAngles = ligandAngles(children.length, ca?.lonePairs ?? 0)
-          }
-        } else {
-          const back = parentAngle.get(cur) ?? Math.PI
-          const forward = back + Math.PI
-          if (children.length === 1) {
-            childAngles = [forward]
-          } else if (children.length === 2) {
-            // Put a branching neighbor straight forward and a terminal neighbor perpendicular
-            const hasBranch = children.some((c) => degOf(c) > 1)
-            if (hasBranch) {
-              const ordered = [...children].sort((a, b) => degOf(b) - degOf(a))
-              children.splice(0, children.length, ...ordered)
-              childAngles = [forward, forward - deg(90)]
-            } else {
-              childAngles = [forward - deg(60), forward + deg(60)]
-            }
-          } else if (children.length === 3) {
-            // Classic orthogonal Lewis T-cross: put branching neighbor straight forward, terminals at ±90°
-            const sorted = [...children].sort((a, b) => degOf(b) - degOf(a))
-            // [terminal, branch (middle -> forward), terminal]
-            const arranged = [sorted[1], sorted[0], sorted[2]]
-            children.splice(0, children.length, ...arranged)
-            childAngles = [forward - deg(90), forward, forward + deg(90)]
-          } else {
-            const spread = deg(200)
-            childAngles = children.map(
-              (_, i) =>
-                forward - spread / 2 + (spread * i) / (children.length - 1),
-            )
-          }
-        }
-
-        children.forEach((child, i) => {
-          visited.add(child)
-          const ang = childAngles[i] ?? 0
-          pos.set(child, {
-            x: cp.x + Math.cos(ang) * step,
-            y: cp.y + Math.sin(ang) * step,
+      const heavyOthers = heavyAtoms.filter((a) => a.index !== centerIdx)
+      if (heavyOthers.length) {
+        const angles = ligandAngles(heavyOthers.length, centerAtom.lonePairs)
+        const reach = radiusForAngles(angles)
+        heavyOthers.forEach((a, i) => {
+          const ang = angles[i] ?? (i * Math.PI * 2) / heavyOthers.length
+          pos.set(a.index, {
+            x: CX + Math.cos(ang) * reach,
+            y: CY + Math.sin(ang) * reach,
           })
-          parentAngle.set(child, ang + Math.PI)
-          queue.push(child)
         })
       }
-
+      placeHydrogens(atoms, bonds, pos)
+      ;({ svgW, svgH } = fitPositions(pos))
+    } else {
+      layoutTree(atoms, bonds, centerIdx, pos)
+      placeHydrogens(atoms, bonds, pos)
       ;({ svgW, svgH } = fitPositions(pos))
     }
   }
 
-  // Draw bonds
   const bondLines: string[] = []
   for (const b of bonds) {
     const pa = pos.get(b.a)
@@ -425,7 +637,7 @@ export function renderLewisSvg(
     const uy = dy / len
     const px = -uy
     const py = ux
-    const trim = 16
+    const trim = 15
     const x1 = pa.x + ux * trim
     const y1 = pa.y + uy * trim
     const x2 = pb.x - ux * trim
@@ -454,7 +666,6 @@ export function renderLewisSvg(
     return neighbors
   }
 
-  // Draw lone-pair electron dot pairs
   const lpDots: string[] = []
   const lpDirsByAtom = new Map<number, number[]>()
   for (const atom of atoms) {
@@ -477,7 +688,6 @@ export function renderLewisSvg(
     }
   }
 
-  // Draw atom symbols + formal charges in gaps away from bonds / lone pairs
   const atomLabels: string[] = []
   const fcMarks: string[] = []
   for (const atom of atoms) {
@@ -496,9 +706,9 @@ export function renderLewisSvg(
     const fc = formalChargeByIndex?.[atom.index] ?? 0
     if (fc !== 0) {
       const label = formatFormalCharge(fc)
-      const dist = formalChargeDistance(lpDirsByAtom.get(atom.index) ?? [])
-      const cx = p.x + Math.cos(FORMAL_CHARGE_ANGLE) * dist
-      const cy = p.y + Math.sin(FORMAL_CHARGE_ANGLE) * dist
+      const d = formalChargeDistance(lpDirsByAtom.get(atom.index) ?? [])
+      const cx = p.x + Math.cos(FORMAL_CHARGE_ANGLE) * d
+      const cy = p.y + Math.sin(FORMAL_CHARGE_ANGLE) * d
       const cls = fc > 0 ? 'fc-pos' : 'fc-neg'
       fcMarks.push(
         `<text class="lewis-fc ${cls}" x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${escapeXml(label)}</text>`,

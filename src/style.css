@@ -1930,7 +1930,7 @@ select {
   padding: 6px;
   display: flex;
   min-height: 150px;
-  max-height: 205px;
+  max-height: 320px;
   overflow: auto;
   scrollbar-width: thin;
   scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
@@ -1954,7 +1954,7 @@ select {
 .lewis-svg:not(.is-scrollable) {
   width: 100%;
   height: auto;
-  max-height: 170px;
+  max-height: 280px;
 }
 
 .lewis-svg.is-scrollable {

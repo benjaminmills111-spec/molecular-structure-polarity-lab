@@ -1,5 +1,6 @@
 import { ELEMENTS, defaultBondLength } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
+import { valenceElectrons } from './formalCharge'
 import {
   distance,
   midpoint,
@@ -149,6 +150,8 @@ export function resolveBuilder(
   builder: BuilderState,
   getEn: (element: string, index: number) => number,
 ): ResolvedMolecule {
+  // Keep Lewis / FC / 3D lobes aligned with the auto LP rule (incl. hypervalent).
+  builder = syncAutoLonePairs(builder)
   const def = builderToDef(builder)
   const positions = builder.atoms.map((a) => [...a.position] as Vec3)
 
@@ -649,20 +652,35 @@ export function bondAtoms(
   return syncAutoLonePairs(next)
 }
 
-/** Full-octet default lone pairs for atom `index`: 4 minus bond order sum for octet atoms. */
+/**
+ * Default lone pairs for Lewis / VSEPR teaching counts.
+ *
+ * Prefer a filled octet (LP = 4 − Σ bond orders) while the atom still fits in
+ * an octet, so freshly placed C/N/O/F/S/Cl/… show a full shell. Once the
+ * structure needs an expanded count (SF₄, ClF₃, BrF₅, …), fall back to the
+ * neutral valence rule LP = ⌊(V − Σ bond orders) / 2⌋.
+ */
 export function defaultLonePairsForAtom(
   builder: BuilderState,
   index: number,
 ): number {
   const atom = builder.atoms[index]
   if (!atom) return 0
-  const info = ELEMENTS[atom.element]
-  if (!info) return 0
   if (atom.element === 'H' || atom.element === 'He') return 0
-  if (info.group < 14 || info.group > 18) return 0
+  const info = ELEMENTS[atom.element]
+  const V = valenceElectrons(atom.element)
+  if (V === null || !info) return 0
 
   const bondSum = atomBondOrderSum(builder, index)
-  const raw = Math.max(0, 4 - bondSum)
+  const valenceLp = Math.max(0, Math.floor((V - bondSum) / 2))
+  let raw = valenceLp
+  // Freshly placed B/Al: show a full octet until bonds are added (BF₃ stays 0 LP).
+  if (info.group === 13 && bondSum === 0) {
+    raw = 4
+  } else if (info.group >= 14 && info.group <= 18 && bondSum + valenceLp <= 4) {
+    // Groups 14–18: keep the full-octet look until expansion is required.
+    raw = Math.max(0, 4 - bondSum)
+  }
   const maxLp = maxLonePairsForAtom(builder, index)
   return Math.max(0, Math.min(maxLp, raw))
 }

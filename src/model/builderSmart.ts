@@ -2,9 +2,11 @@ import { defaultBondLength } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
 import {
   builderToDef,
+  syncAutoLonePairs,
   type BuilderBond,
   type BuilderState,
 } from './builder'
+import type { ResolvedMolecule } from './geometry'
 import {
   findAllHeavyRings,
   placeAllHeavyRings,
@@ -92,17 +94,11 @@ function collectSubtree(
   return out
 }
 
-export function suggestVsepr(
-  builder: BuilderState,
-  centerIndex = builder.centralAtom,
-): VseprSuggestion | null {
-  if (!builder.atoms.length) return null
-  const c = centerIndex
-  const centerAtom = builder.atoms[c]
-  if (!centerAtom) return null
-  const ligands = ligandsOfCentral(builder.bonds, c)
-  const lonePairs = centerAtom.lonePairs
-  const bondedAtoms = ligands.length
+/** Map bonded ligands + lone pairs → textbook VSEPR labels (shared by builder + visualizer). */
+export function classifyVsepr(
+  bondedAtoms: number,
+  lonePairs: number,
+): Omit<VseprSuggestion, 'central'> | null {
   const stericNumber = bondedAtoms + lonePairs
   if (stericNumber === 0) return null
 
@@ -197,10 +193,11 @@ export function suggestVsepr(
       canSnap = bondedAtoms === 3
     }
     angleLabel = 'X–A–X'
+  } else {
+    return null
   }
 
   return {
-    central: c,
     stericNumber,
     bondedAtoms,
     lonePairs,
@@ -210,6 +207,36 @@ export function suggestVsepr(
     angleLabel,
     canSnap,
   }
+}
+
+export function suggestVsepr(
+  builder: BuilderState,
+  centerIndex = builder.centralAtom,
+): VseprSuggestion | null {
+  if (!builder.atoms.length) return null
+  builder = syncAutoLonePairs(builder)
+  const c = centerIndex
+  const centerAtom = builder.atoms[c]
+  if (!centerAtom) return null
+  const ligands = ligandsOfCentral(builder.bonds, c)
+  const classified = classifyVsepr(ligands.length, centerAtom.lonePairs)
+  if (!classified) return null
+  return { central: c, ...classified }
+}
+
+/** VSEPR at an atom on a resolved (catalog / custom) molecule. */
+export function suggestVseprForResolved(
+  resolved: ResolvedMolecule,
+  centerIndex: number,
+): VseprSuggestion | null {
+  const center = resolved.atoms.find((a) => a.index === centerIndex)
+  if (!center) return null
+  const bondedAtoms = resolved.bonds.filter(
+    (b) => b.a === centerIndex || b.b === centerIndex,
+  ).length
+  const classified = classifyVsepr(bondedAtoms, center.lonePairs)
+  if (!classified) return null
+  return { central: centerIndex, ...classified }
 }
 
 function normalize(v: Vec3): Vec3 {
@@ -398,6 +425,7 @@ function bondOrderBetween(bonds: BuilderBond[], a: number, b: number): 1 | 2 | 3
  * with typical bond lengths.
  */
 export function snapToVsepr(builder: BuilderState): BuilderState {
+  builder = syncAutoLonePairs(builder)
   const suggestion = suggestVsepr(builder)
   if (!suggestion?.canSnap) return builder
 
@@ -802,6 +830,7 @@ function snapCyclicMoleculeToVsepr(
  */
 export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
   if (builder.atoms.length < 2) return builder
+  builder = syncAutoLonePairs(builder)
 
   const adj = new Map<number, number[]>()
   const bondOrderMap = new Map<string, 1 | 2 | 3>()
@@ -952,6 +981,7 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
  * for geometry / hybridization / bond-angle reporting only.
  */
 export function builderToStudyDef(builder: BuilderState): MoleculeDef {
+  builder = syncAutoLonePairs(builder)
   const hub = highestConnectivityAtom(builder)
   const raw = builderToDef({ ...builder, centralAtom: hub })
   const n = raw.atoms.length

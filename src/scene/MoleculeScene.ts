@@ -4,6 +4,7 @@ import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer
 import { ELEMENTS } from '../data/elements'
 import {
   formatAngleList,
+  geometryFocusAtom,
   measuredAngles,
   type ResolvedMolecule,
 } from '../model/geometry'
@@ -112,10 +113,17 @@ export class MoleculeScene {
   /** Fired when an atom drag ends (refresh inspector). */
   onAtomDragEnd: (() => void) | null = null
   /**
-   * Fired while dragging Molecule A or B in Dipole Visualizer mode.
+   * Fired on pointer-up after dragging Molecule A or B.
    * Each rotation is a world-space (camera-aligned) axis and angle in radians.
    */
   onInducedRotate:
+    | ((side: 'A' | 'B', rotations: { axis: Vec3; angle: number }[]) => void)
+    | null = null
+  /**
+   * Fired during an IMF drag (throttled) so induction / faded clouds can update
+   * without a full scene rebuild. Does not bake orientation into app state.
+   */
+  onInducedLiveClouds:
     | ((side: 'A' | 'B', rotations: { axis: Vec3; angle: number }[]) => void)
     | null = null
   /** When true, empty clicks place / tools run; orbit still works on drag. */
@@ -263,10 +271,21 @@ export class MoleculeScene {
   private draggingAtom: number | null = null
   private draggingInduced: 'A' | 'B' | null = null
   private lastDragClient = { x: 0, y: 0 }
-  /** Coalesce IMF drag commits to one scene rebuild per animation frame. */
-  private inducedCommitRaf: number | null = null
+  /** Trailing timer for throttled IMF live-cloud updates while dragging. */
+  private inducedLiveTimer: ReturnType<typeof setTimeout> | null = null
+  private lastInducedLiveAt = 0
+  /** Minimum ms between live cloud/induction refreshes during a drag. */
+  private readonly inducedLiveMinMs = 55
+  /** rAF handle for fading electron clouds out at the start of an IMF drag. */
+  private cloudFadeRaf: number | null = null
   /** Live molecule roots in IMF mode; rotated in-place between frame rebuilds. */
   private readonly molGroups: Partial<Record<'A' | 'B', THREE.Group>> = {}
+  /**
+   * Placement rotation baked into each IMF molecule group's local meshes at the
+   * last full rebuild. Live cloud refreshes must use this so shells stay aligned
+   * with atoms while `group.quaternion` carries the in-progress drag spin.
+   */
+  private readonly molLocalRotation: Partial<Record<'A' | 'B', Vec3>> = {}
   /** Parent for newly created molecule meshes (root, or a mol group in IMF mode). */
   private attachTarget: THREE.Object3D = this.root
   /** Atom and bond meshes of Molecule A / B that start a 3D drag (Dipole Visualizer only). */
@@ -329,6 +348,10 @@ export class MoleculeScene {
         this.controls.enabled = false
         this.renderer.domElement.setPointerCapture(event.pointerId)
         this.renderer.domElement.style.cursor = 'grabbing'
+        this.fadeOutElectronClouds()
+        // First live refresh soon so the dim cloud picks up induction quickly.
+        this.lastInducedLiveAt = 0
+        this.scheduleInducedLiveClouds()
       }
     }
   }
@@ -358,12 +381,106 @@ export class MoleculeScene {
     return typeof idx === 'number' ? idx : null
   }
 
-  private scheduleInducedCommit() {
-    if (this.inducedCommitRaf !== null) return
-    this.inducedCommitRaf = requestAnimationFrame(() => {
-      this.inducedCommitRaf = null
-      if (this.draggingInduced) this.commitInducedDrag(this.draggingInduced)
+  private cancelInducedLiveTimer() {
+    if (this.inducedLiveTimer !== null) {
+      clearTimeout(this.inducedLiveTimer)
+      this.inducedLiveTimer = null
+    }
+  }
+
+  /** Throttled live cloud/induction refresh — keeps the group spin uninterrupted. */
+  private scheduleInducedLiveClouds() {
+    if (!this.draggingInduced || !this.onInducedLiveClouds) return
+    const now = performance.now()
+    const elapsed = now - this.lastInducedLiveAt
+    if (elapsed >= this.inducedLiveMinMs) {
+      this.cancelInducedLiveTimer()
+      this.lastInducedLiveAt = now
+      this.commitInducedLiveClouds(this.draggingInduced)
+      return
+    }
+    if (this.inducedLiveTimer !== null) return
+    this.inducedLiveTimer = setTimeout(() => {
+      this.inducedLiveTimer = null
+      this.lastInducedLiveAt = performance.now()
+      if (this.draggingInduced) this.commitInducedLiveClouds(this.draggingInduced)
+    }, this.inducedLiveMinMs - elapsed)
+  }
+
+  private cancelCloudFade() {
+    if (this.cloudFadeRaf !== null) {
+      cancelAnimationFrame(this.cloudFadeRaf)
+      this.cloudFadeRaf = null
+    }
+  }
+
+  /** Dim electron clouds during IMF drag so the skeleton stays readable. */
+  private fadeOutElectronClouds() {
+    this.cancelCloudFade()
+    /** Keep a soft ghost of the cloud — faded, not gone. */
+    const dragOpacity = 0.4
+    type FadeTarget = {
+      setOpacity: (v: number) => void
+      base: number
+      obj: THREE.Object3D
+    }
+    const targets: FadeTarget[] = []
+    this.root.traverse((obj) => {
+      if (!obj.userData.electronCloud) return
+      if (obj instanceof THREE.Mesh) {
+        const mat = obj.material
+        if (mat instanceof THREE.ShaderMaterial && mat.uniforms.uOpacity) {
+          const base =
+            (obj.userData.cloudBaseOpacity as number | undefined) ??
+            (mat.uniforms.uOpacity.value as number)
+          targets.push({
+            obj,
+            base,
+            setOpacity: (v) => {
+              mat.uniforms.uOpacity.value = v
+            },
+          })
+          return
+        }
+      }
+      if (obj instanceof THREE.Points) {
+        const mat = obj.material
+        if (mat instanceof THREE.PointsMaterial) {
+          const base =
+            (obj.userData.cloudBaseOpacity as number | undefined) ?? mat.opacity
+          targets.push({
+            obj,
+            base,
+            setOpacity: (v) => {
+              mat.opacity = v
+            },
+          })
+        }
+      }
     })
+    if (!targets.length) return
+
+    const start = performance.now()
+    const dur = 140
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - start) / dur)
+      // Ease toward the dim drag level without popping out of view.
+      const k = 1 - (1 - dragOpacity) * t * t
+      for (const target of targets) {
+        target.setOpacity(target.base * k)
+        target.obj.visible = true
+      }
+      if (t < 1) {
+        this.cloudFadeRaf = requestAnimationFrame(tick)
+      } else {
+        this.cloudFadeRaf = null
+        for (const target of targets) {
+          target.setOpacity(target.base * dragOpacity)
+          target.obj.visible = true
+        }
+      }
+    }
+    this.cloudFadeRaf = requestAnimationFrame(tick)
   }
 
   private onPointerMove = (event: PointerEvent) => {
@@ -395,7 +512,8 @@ export class MoleculeScene {
         q.setFromAxisAngle(right, dy * k)
         group.quaternion.premultiply(q)
       }
-      this.scheduleInducedCommit()
+      // Throttled cloud refresh — molecule keeps spinning on the group quaternion.
+      this.scheduleInducedLiveClouds()
       return
     }
     if (this.draggingAtom !== null && this.onAtomDrag) {
@@ -414,26 +532,37 @@ export class MoleculeScene {
     }
   }
 
-  /** Bake the in-place IMF drag quaternion into orientation state and rebuild clouds. */
-  private commitInducedDrag(side: 'A' | 'B') {
-    const group = this.molGroups[side]
-    if (!group || !this.onInducedRotate) return
-    const q = group.quaternion.clone().normalize()
+  private quatToRotations(
+    qIn: THREE.Quaternion,
+  ): { axis: Vec3; angle: number }[] {
+    const q = qIn.clone().normalize()
     const angle = 2 * Math.acos(Math.min(1, Math.max(-1, q.w)))
-    if (angle < 1e-4) return
+    if (angle < 1e-4) return []
     const s = Math.sqrt(Math.max(0, 1 - q.w * q.w))
     const axis: Vec3 =
       s < 1e-6 ? [0, 1, 0] : [q.x / s, q.y / s, q.z / s]
-    this.onInducedRotate(side, [{ axis, angle }])
+    return [{ axis, angle }]
+  }
+
+  /** Preview induction + faded clouds without baking orientation or rebuilding atoms. */
+  private commitInducedLiveClouds(side: 'A' | 'B') {
+    const group = this.molGroups[side]
+    if (!group || !this.onInducedLiveClouds) return
+    this.onInducedLiveClouds(side, this.quatToRotations(group.quaternion))
+  }
+
+  /** Bake the in-place IMF drag quaternion into orientation state and rebuild. */
+  private commitInducedDrag(side: 'A' | 'B') {
+    const group = this.molGroups[side]
+    if (!group || !this.onInducedRotate) return
+    this.onInducedRotate(side, this.quatToRotations(group.quaternion))
   }
 
   private onPointerUp = (event: PointerEvent) => {
     const wasDraggingAtom = this.draggingAtom !== null
     const wasDraggingInduced = this.draggingInduced
-    if (this.inducedCommitRaf !== null) {
-      cancelAnimationFrame(this.inducedCommitRaf)
-      this.inducedCommitRaf = null
-    }
+    this.cancelInducedLiveTimer()
+    this.cancelCloudFade()
     if (wasDraggingAtom || wasDraggingInduced) {
       this.controls.enabled = true
       try {
@@ -448,6 +577,7 @@ export class MoleculeScene {
     }
 
     if (wasDraggingInduced) {
+      // Final bake with full-opacity clouds (draggingInduced already cleared).
       this.commitInducedDrag(wasDraggingInduced)
     }
 
@@ -499,6 +629,7 @@ export class MoleculeScene {
   }
 
   private clearRoot() {
+    this.cancelCloudFade()
     while (this.root.children.length) {
       const obj = this.root.children[0]
       this.root.remove(obj)
@@ -529,7 +660,142 @@ export class MoleculeScene {
     this.bondMeshes.length = 0
     delete this.molGroups.A
     delete this.molGroups.B
+    delete this.molLocalRotation.A
+    delete this.molLocalRotation.B
     this.attachTarget = this.root
+  }
+
+  private disposeSceneObject(obj: THREE.Object3D) {
+    obj.traverse((child) => {
+      if (child instanceof CSS2DObject) {
+        child.element.remove()
+      }
+      if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
+        child.geometry.dispose()
+        const mat = child.material
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
+        else mat.dispose()
+      }
+      if (child instanceof THREE.Points) {
+        child.geometry.dispose()
+        const mat = child.material
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
+        else mat.dispose()
+      }
+    })
+  }
+
+  /** Drop electron clouds and IMF overlay bits without rebuilding atom meshes. */
+  private removeInducedDragFx() {
+    const victims: THREE.Object3D[] = []
+    this.root.traverse((obj) => {
+      if (obj.userData.electronCloud || obj.userData.inducedDragFx) {
+        victims.push(obj)
+      }
+    })
+    const marked = new Set(victims)
+    for (const obj of victims) {
+      if (obj.parent && marked.has(obj.parent)) continue
+      obj.parent?.remove(obj)
+      this.disposeSceneObject(obj)
+    }
+  }
+
+  private addHydrogenBondOverlays(interaction: InteractionResult) {
+    for (const hb of interaction.hydrogenBonds) {
+      const p1 = new THREE.Vector3(
+        hb.hPos[0] * SCALE,
+        hb.hPos[1] * SCALE,
+        hb.hPos[2] * SCALE,
+      )
+      const p2 = new THREE.Vector3(
+        hb.acceptorPos[0] * SCALE,
+        hb.acceptorPos[1] * SCALE,
+        hb.acceptorPos[2] * SCALE,
+      )
+      const geo = new THREE.BufferGeometry().setFromPoints([p1, p2])
+      const mat = new THREE.LineDashedMaterial({
+        color: 0x38f2d6,
+        dashSize: 0.14,
+        gapSize: 0.1,
+        transparent: true,
+        opacity: 0.85,
+        depthTest: false,
+      })
+      const line = new THREE.Line(geo, mat)
+      line.computeLineDistances()
+      line.renderOrder = 30
+      line.userData.inducedDragFx = true
+      this.root.add(line)
+
+      const el = document.createElement('div')
+      el.className = 'measure-label hbond'
+      el.textContent = 'H-bond'
+      const obj = new CSS2DObject(el)
+      obj.position.copy(p1).lerp(p2, 0.5)
+      obj.position.y += 0.18
+      obj.userData.inducedDragFx = true
+      this.root.add(obj)
+    }
+  }
+
+  /**
+   * Lightweight IMF drag refresh: swap faded clouds, H-bonds, and net dipoles
+   * using the live pose, without disposing atom/bond meshes or resetting the
+   * drag quaternion.
+   */
+  refreshInducedDragFx(
+    molecules: SceneMolecule[],
+    interaction: InteractionResult | null | undefined,
+    cloudOpacity: number,
+    showNetDipole = false,
+    representation: Representation = 'ballStick',
+  ) {
+    this.cancelCloudFade()
+    this.removeInducedDragFx()
+    const cloudVis = Math.max(0, cloudOpacity) * 0.4
+    for (const mol of molecules) {
+      const side = mol.side
+      const group = side ? this.molGroups[side] : null
+      const baseRot = side ? this.molLocalRotation[side] : null
+      if (!group || !baseRot) continue
+
+      if (cloudVis >= 0.02) {
+        this.attachTarget = group
+        const drawPlacement: WorldPlacement = {
+          offset: [0, 0, 0],
+          rotation: baseRot,
+        }
+        const clouds = cloudRadii(mol.resolved, mol.charges)
+        this.addElectronCloud(
+          mol.resolved,
+          clouds,
+          cloudVis,
+          drawPlacement,
+          mol.charges,
+          mol.cloudShift,
+          true,
+        )
+      }
+
+      if (showNetDipole && mol.polarity.netMagnitude > 0.2) {
+        // World dipole → group-local so the arrow tracks the live drag quaternion.
+        const invQ = group.quaternion.clone().invert()
+        const dirLocal = new THREE.Vector3(...mol.polarity.netDipole).applyQuaternion(
+          invQ,
+        )
+        const geomPlacement: WorldPlacement = {
+          offset: [0, 0, 0],
+          rotation: baseRot,
+        }
+        this.attachTarget = group
+        this.addNetDipoleOverlay(mol, geomPlacement, dirLocal, representation, true)
+      }
+    }
+    this.attachTarget = this.root
+    if (interaction?.hydrogenBonds.length) {
+      this.addHydrogenBondOverlays(interaction)
+    }
   }
 
   update(
@@ -543,39 +809,7 @@ export class MoleculeScene {
     }
 
     if (interaction?.hydrogenBonds.length) {
-      for (const hb of interaction.hydrogenBonds) {
-        const p1 = new THREE.Vector3(
-          hb.hPos[0] * SCALE,
-          hb.hPos[1] * SCALE,
-          hb.hPos[2] * SCALE,
-        )
-        const p2 = new THREE.Vector3(
-          hb.acceptorPos[0] * SCALE,
-          hb.acceptorPos[1] * SCALE,
-          hb.acceptorPos[2] * SCALE,
-        )
-        const geo = new THREE.BufferGeometry().setFromPoints([p1, p2])
-        const mat = new THREE.LineDashedMaterial({
-          color: 0x38f2d6,
-          dashSize: 0.14,
-          gapSize: 0.1,
-          transparent: true,
-          opacity: 0.85,
-          depthTest: false,
-        })
-        const line = new THREE.Line(geo, mat)
-        line.computeLineDistances()
-        line.renderOrder = 30
-        this.root.add(line)
-
-        const el = document.createElement('div')
-        el.className = 'measure-label hbond'
-        el.textContent = 'H-bond'
-        const obj = new CSS2DObject(el)
-        obj.position.copy(p1).lerp(p2, 0.5)
-        obj.position.y += 0.18
-        this.root.add(obj)
-      }
+      this.addHydrogenBondOverlays(interaction)
     }
 
     if (this.builderActive) {
@@ -631,6 +865,7 @@ export class MoleculeScene {
         placement.offset[2] * SCALE,
       )
       this.molGroups[side] = group
+      this.molLocalRotation[side] = [...placement.rotation] as Vec3
       this.root.add(group)
     }
     const parent: THREE.Object3D = group ?? this.root
@@ -776,17 +1011,19 @@ export class MoleculeScene {
     }
 
     if (showMeasures && overlays.bondAngles && resolved.def.atoms.length > 2) {
-      const c = resolved.def.centralAtom
-      const angleList = resolved.def.bondAngles.length
-        ? resolved.def.bondAngles
-        : measuredAngles(resolved)
-      if (angleList.length) {
+      const focusSelected =
+        selectable &&
+        selectedSide === side &&
+        selectedAtom !== null
+          ? selectedAtom
+          : null
+      const c = geometryFocusAtom(resolved, focusSelected)
+      const angleList = measuredAngles(resolved, c)
+      const focusEl = resolved.atoms.find((a) => a.index === c)?.element
+      if (angleList.length && resolved.atoms[c]) {
         const el = document.createElement('div')
         el.className = 'measure-label angle'
-        const prefix =
-          resolved.def.angleLabel && resolved.def.angleLabel !== '—'
-            ? resolved.def.angleLabel
-            : 'Angles'
+        const prefix = focusEl ? `Angles at ${focusEl}` : 'Angles'
         el.textContent = `${prefix}: ${formatAngleList(angleList)}`
         const obj = new CSS2DObject(el)
         const cp = posOf(resolved.atoms[c].position)
@@ -810,83 +1047,114 @@ export class MoleculeScene {
         drawPlacement,
         charges,
         cloudShift,
+        false,
       )
     }
 
-    // Net dipole stays in the scene frame (does not spin with the molecule group).
-    this.attachTarget = this.root
     if (overlays.netDipole && polarity.netMagnitude > 0.2) {
-      const isCustom =
-        resolved.def.id === 'custom' || resolved.def.category === 'Builder'
-      const isNonpolarDiatomic =
-        resolved.atoms.length === 2 &&
-        resolved.atoms[0].element === resolved.atoms[1].element
-
-      let centerLocal: Vec3
-      if (isCustom) {
-        let cx = 0
-        let cy = 0
-        let cz = 0
-        for (const atom of resolved.atoms) {
-          cx += atom.position[0]
-          cy += atom.position[1]
-          cz += atom.position[2]
-        }
-        const nAt = Math.max(1, resolved.atoms.length)
-        centerLocal = [cx / nAt, cy / nAt, cz / nAt]
-      } else if (isNonpolarDiatomic) {
-        centerLocal = midpoint(
-          resolved.atoms[0].position,
-          resolved.atoms[1].position,
-        )
-      } else {
-        centerLocal =
-          resolved.atoms[resolved.def.centralAtom]?.position ??
-          ([0, 0, 0] as Vec3)
-      }
-
-      const origin = this.worldVec(centerLocal, placement)
-      const dirWorld = new THREE.Vector3(...polarity.netDipole)
-      const dirUnit = dirWorld.clone().normalize()
-
-      let maxProj = 0
-      for (const atom of resolved.atoms) {
-        const info = ELEMENTS[atom.element]
-        const atomR =
-          (representation === 'spaceFill'
-            ? (info?.vanDerWaals ?? 1.4) * 0.55
-            : Math.max(0.18, (info?.radius ?? 0.5) * 0.55)) * SCALE
-        const rel = this.worldVec(atom.position, placement).sub(origin)
-        maxProj = Math.max(maxProj, rel.dot(dirUnit) + atomR)
-      }
-
-      const baseLen = dirWorld.length() * SCALE * 1.35
-      const minClearLen =
-        maxProj + (representation === 'spaceFill' ? 1.15 : 0.75)
-      const arrowLen = Math.max(baseLen, minClearLen)
-      const arrowVec = dirUnit.clone().multiplyScalar(arrowLen)
-
-      this.addArrow(
-        origin,
-        arrowVec,
-        0xff4d4d,
-        true,
-        representation === 'spaceFill',
+      // IMF: parent to the molecule group so the arrow spins with drag between refreshes.
+      // Single-molecule mode: draw in the scene root (placement already world-space).
+      this.attachTarget = parent
+      const geomPlacement: WorldPlacement = useGroup
+        ? { offset: [0, 0, 0], rotation: placement.rotation }
+        : placement
+      const dir = new THREE.Vector3(...polarity.netDipole)
+      this.addNetDipoleOverlay(
+        mol,
+        geomPlacement,
+        dir,
+        representation,
+        !!useGroup,
       )
-
-      const el = document.createElement('div')
-      el.className = 'measure-label net-dipole'
-      el.textContent = mol.labelPrefix
-        ? `${mol.labelPrefix} net dipole`
-        : 'Net dipole'
-      const obj = new CSS2DObject(el)
-      obj.position.copy(
-        origin.clone().addScaledVector(dirUnit, arrowLen + 0.35),
-      )
-      this.root.add(obj)
     }
 
     this.attachTarget = this.root
+  }
+
+  /** Dipole origin in molecule-local Å (matches atom / measure conventions). */
+  private dipoleCenterLocal(resolved: ResolvedMolecule): Vec3 {
+    const isCustom =
+      resolved.def.id === 'custom' || resolved.def.category === 'Builder'
+    const isNonpolarDiatomic =
+      resolved.atoms.length === 2 &&
+      resolved.atoms[0].element === resolved.atoms[1].element
+    if (isCustom) {
+      let cx = 0
+      let cy = 0
+      let cz = 0
+      for (const atom of resolved.atoms) {
+        cx += atom.position[0]
+        cy += atom.position[1]
+        cz += atom.position[2]
+      }
+      const nAt = Math.max(1, resolved.atoms.length)
+      return [cx / nAt, cy / nAt, cz / nAt]
+    }
+    if (isNonpolarDiatomic) {
+      return midpoint(resolved.atoms[0].position, resolved.atoms[1].position)
+    }
+    return (
+      resolved.atoms[resolved.def.centralAtom]?.position ?? ([0, 0, 0] as Vec3)
+    )
+  }
+
+  /**
+   * Draw the net-dipole arrow + label into `attachTarget`.
+   * `dir` is in the same frame as `geomPlacement` (group-local for IMF).
+   * When `asDragFx`, meshes are tagged so live IMF refresh can replace them.
+   */
+  private addNetDipoleOverlay(
+    mol: SceneMolecule,
+    geomPlacement: WorldPlacement,
+    dir: THREE.Vector3,
+    representation: Representation,
+    asDragFx: boolean,
+  ) {
+    const { resolved } = mol
+    if (dir.lengthSq() < 1e-8) return
+    const centerLocal = this.dipoleCenterLocal(resolved)
+    const origin = this.worldVec(centerLocal, geomPlacement)
+    const dirUnit = dir.clone().normalize()
+
+    let maxProj = 0
+    for (const atom of resolved.atoms) {
+      const info = ELEMENTS[atom.element]
+      const atomR =
+        (representation === 'spaceFill'
+          ? (info?.vanDerWaals ?? 1.4) * 0.55
+          : Math.max(0.18, (info?.radius ?? 0.5) * 0.55)) * SCALE
+      const rel = this.worldVec(atom.position, geomPlacement).sub(origin)
+      maxProj = Math.max(maxProj, rel.dot(dirUnit) + atomR)
+    }
+
+    const baseLen = dir.length() * SCALE * 1.35
+    const minClearLen = maxProj + (representation === 'spaceFill' ? 1.15 : 0.75)
+    const arrowLen = Math.max(baseLen, minClearLen)
+    const arrowVec = dirUnit.clone().multiplyScalar(arrowLen)
+
+    const before = this.attachTarget.children.length
+    this.addArrow(
+      origin,
+      arrowVec,
+      0xff4d4d,
+      true,
+      representation === 'spaceFill',
+    )
+
+    const el = document.createElement('div')
+    el.className = 'measure-label net-dipole'
+    el.textContent = mol.labelPrefix
+      ? `${mol.labelPrefix} net dipole`
+      : 'Net dipole'
+    const label = new CSS2DObject(el)
+    label.position.copy(origin.clone().addScaledVector(dirUnit, arrowLen + 0.35))
+    this.attachTarget.add(label)
+
+    if (asDragFx) {
+      for (let i = before; i < this.attachTarget.children.length; i++) {
+        this.attachTarget.children[i].userData.inducedDragFx = true
+      }
+    }
   }
 
   /**
@@ -903,6 +1171,7 @@ export class MoleculeScene {
     additive = false,
     warpWorld?: THREE.Vector3,
     lean = 1,
+    lite = false,
   ) {
     if (opacity < 0.015 || size < 0.05) return
     const angstroms = warpWorld?.length() ?? 0
@@ -957,7 +1226,12 @@ export class MoleculeScene {
         }
       `,
     })
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(size * 0.5, 36, 24), mat)
+    const segs = lite ? 24 : 36
+    const rings = lite ? 16 : 24
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(size * 0.5, segs, rings),
+      mat,
+    )
     mesh.position.copy(position)
     if (warpWorld && angstroms > 1e-4 && polarU > 0.02) {
       const dir = warpWorld.clone().normalize()
@@ -969,6 +1243,8 @@ export class MoleculeScene {
       mesh.position.addScaledVector(dir, polarU * size * 0.34)
     }
     mesh.renderOrder = renderOrder
+    mesh.userData.electronCloud = true
+    mesh.userData.cloudBaseOpacity = opacity
     this.attachTarget.add(mesh)
   }
 
@@ -1004,6 +1280,8 @@ export class MoleculeScene {
         }),
       )
       points.renderOrder = layer.renderOrder
+      points.userData.electronCloud = true
+      points.userData.cloudBaseOpacity = layer.opacity
       this.attachTarget.add(points)
     }
   }
@@ -1015,12 +1293,14 @@ export class MoleculeScene {
     placement: WorldPlacement,
     charges: number[],
     cloudShift: Vec3[],
+    lite = false,
   ) {
     const v = Math.max(0, Math.min(1, visibility))
     if (v < 0.02) return
     const maxAbs = Math.max(0.2, ...charges.map((c) => Math.abs(c)))
 
-    // Clear layered shells — easy to read, still softly orbital
+    // Clear layered shells — easy to read, still softly orbital.
+    // Drag uses two shells + sparse sparkles so induction stays cheap but readable.
     for (const atom of resolved.atoms) {
       const t = Math.max(-1, Math.min(1, charges[atom.index] / maxAbs))
       // Electron-rich atoms get a fuller, warmer cloud
@@ -1030,11 +1310,36 @@ export class MoleculeScene {
       const pos = this.worldVec(atom.position, placement)
       const warpWorld = this.worldDir(warp, placement)
       const cloudR = clouds[atom.index] * SCALE * 1.05
-      const glowLayers = [
-        { scale: 2.05, opacity: 0.2 * richness, additive: false, lean: 1 },
-        { scale: 1.45, opacity: 0.28 * richness, additive: false, lean: 0.7 },
-        { scale: 0.95, opacity: 0.22 * richness, additive: false, lean: 0.35 },
-      ] as const
+      const glowLayers = lite
+        ? [
+            {
+              scale: 1.9,
+              opacity: 0.22 * richness,
+              additive: false,
+              lean: 1,
+            },
+            {
+              scale: 1.25,
+              opacity: 0.3 * richness,
+              additive: false,
+              lean: 0.65,
+            },
+          ]
+        : [
+            { scale: 2.05, opacity: 0.2 * richness, additive: false, lean: 1 },
+            {
+              scale: 1.45,
+              opacity: 0.28 * richness,
+              additive: false,
+              lean: 0.7,
+            },
+            {
+              scale: 0.95,
+              opacity: 0.22 * richness,
+              additive: false,
+              lean: 0.35,
+            },
+          ]
       glowLayers.forEach((layer, i) => {
         this.addSoftGlow(
           pos,
@@ -1045,12 +1350,18 @@ export class MoleculeScene {
           layer.additive,
           warpWorld,
           layer.lean,
+          lite,
         )
       })
     }
 
-    // Sparse soft sparkles — texture without hiding the shell shape
-    const samples = buildElectronCloudSamples(resolved, 90, charges, cloudShift)
+    // Sparse soft sparkles — fewer samples while dragging
+    const samples = buildElectronCloudSamples(
+      resolved,
+      lite ? 40 : 90,
+      charges,
+      cloudShift,
+    )
     const positions: number[] = []
     const colors: number[] = []
     for (const s of samples) {
@@ -1062,8 +1373,8 @@ export class MoleculeScene {
 
     this.addSoftPointCloud(positions, colors, [
       {
-        size: 1.15,
-        opacity: 0.1 * v,
+        size: lite ? 1.05 : 1.15,
+        opacity: (lite ? 0.08 : 0.1) * v,
         blending: THREE.NormalBlending,
         renderOrder: 2,
       },

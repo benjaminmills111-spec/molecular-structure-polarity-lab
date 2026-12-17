@@ -249,7 +249,17 @@ function buildScenePack() {
     }
   }
 
+  return buildInducedPack(state.orientationA, state.orientationB)
+}
+
+/** IMF scene pack for the given molecule orientations (degrees). */
+function buildInducedPack(
+  orientationA: MoleculeOrientation,
+  orientationB: MoleculeOrientation,
+) {
+  const defA = molecule(state.inducedMoleculeAId)
   const defB = molecule(state.moleculeBId)
+  const resolvedA = resolveMolecule(defA, state, getEn)
   const resolvedB = resolveMolecule(defB, state, getEn)
   void moleculeExtent(resolvedA)
   void moleculeExtent(resolvedB)
@@ -257,11 +267,11 @@ function buildScenePack() {
   const half = state.separation / 2
   const placeA: WorldPlacement = {
     offset: [-half, 0, 0],
-    rotation: degToRad(state.orientationA),
+    rotation: degToRad(orientationA),
   }
   const placeB: WorldPlacement = {
     offset: [half, 0, 0],
-    rotation: degToRad(state.orientationB),
+    rotation: degToRad(orientationB),
   }
 
   const interaction = computeInteraction(resolvedA, resolvedB, placeA, placeB)
@@ -349,7 +359,10 @@ function patchInteractionInspector(
     const hasHb = ix.hydrogenBonds.length > 0
     hbondBox.hidden = !hasHb
     if (hasHb) {
-      setText('inspect-hbond-dist', `${ix.hydrogenBonds[0].distance.toFixed(1)} Å`)
+      setText(
+        'inspect-hbond-dist',
+        ix.hydrogenBonds.map((hb) => `${hb.distance.toFixed(1)} Å`).join(', '),
+      )
     }
   }
   const tip = document.querySelector('.inspector .notes')
@@ -362,22 +375,52 @@ function syncBuilderPointer() {
   scene.inducedActive = isInducedMode(state.mode)
   scene.onEmptyClick = null
   scene.onAtomDrag = null
-  // IMF drag rotates the molecule group live in the scene; this commits the
-  // final orientation once on pointer-up and rebuilds clouds / H-bonds.
+  // IMF drag spins the molecule group live; orientation bakes on pointer-up.
+  const applyInducedRotations = (
+    o: MoleculeOrientation,
+    rotations: { axis: Vec3; angle: number }[],
+  ): MoleculeOrientation => {
+    let v: Vec3 = [o.x, o.y, o.z]
+    for (const r of rotations) {
+      v = composeOrientation(v, r.axis, r.angle)
+    }
+    return { x: v[0], y: v[1], z: v[2] }
+  }
+  scene.onInducedLiveClouds = isInducedMode(state.mode)
+    ? (side, rotations) => {
+        // Preview only — keep app state unchanged so the drag quaternion stays valid.
+        const orientationA =
+          side === 'A' && rotations.length
+            ? applyInducedRotations(state.orientationA, rotations)
+            : state.orientationA
+        const orientationB =
+          side === 'B' && rotations.length
+            ? applyInducedRotations(state.orientationB, rotations)
+            : state.orientationB
+        const pack = buildInducedPack(orientationA, orientationB)
+        scene.refreshInducedDragFx(
+          pack.molecules,
+          pack.interaction,
+          state.cloudOpacity,
+          state.overlays.netDipole,
+          state.representation,
+        )
+        patchInteractionInspector(pack)
+      }
+    : null
   scene.onInducedRotate = isInducedMode(state.mode)
     ? (side, rotations) => {
         if (rotations.length) {
-          const apply = (o: MoleculeOrientation): MoleculeOrientation => {
-            let v: Vec3 = [o.x, o.y, o.z]
-            for (const r of rotations) {
-              v = composeOrientation(v, r.axis, r.angle)
-            }
-            return { x: v[0], y: v[1], z: v[2] }
-          }
           if (side === 'A') {
-            state = { ...state, orientationA: apply(state.orientationA) }
+            state = {
+              ...state,
+              orientationA: applyInducedRotations(state.orientationA, rotations),
+            }
           } else {
-            state = { ...state, orientationB: apply(state.orientationB) }
+            state = {
+              ...state,
+              orientationB: applyInducedRotations(state.orientationB, rotations),
+            }
           }
         }
         const pack = softRender()

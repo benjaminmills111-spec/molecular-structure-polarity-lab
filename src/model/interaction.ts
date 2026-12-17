@@ -443,12 +443,12 @@ function detectHydrogenBonds(
   scan(molA, worldA, molB, worldB)
   scan(molB, worldB, molA, worldA)
   found.sort((a, b) => a.distance - b.distance)
-  return found.slice(0, 2)
+  return found
 }
 
 function inducePolarity(
   mol: ResolvedMolecule,
-  _placement: WorldPlacement,
+  placement: WorldPlacement,
   base: PolarityResult,
   myWorld: Vec3[],
   neighborWorld: Vec3[],
@@ -479,23 +479,25 @@ function inducePolarity(
     (-fz / flen) * inducedScale,
   ]
 
-  // The permanent dipole is kept in the molecule's reference frame so that
-  // flipping / turning the molecule never changes the arrow. Only the induced
-  // (neighbor-driven) part depends on the current geometry.
+  // Permanent dipole follows the molecule; induced part is already world-space.
+  const permanentWorld = rotateLocal(base.netDipole, placement.rotation)
   const worldNet: Vec3 = [
-    base.netDipole[0] + induced[0],
-    base.netDipole[1] + induced[1],
-    base.netDipole[2] + induced[2],
+    permanentWorld[0] + induced[0],
+    permanentWorld[1] + induced[1],
+    permanentWorld[2] + induced[2],
   ]
 
-  const bondDipoles = base.bondDipoles.map((d) => ({
-    ...d,
-    vector: [
-      d.vector[0] + induced[0] * 0.4,
-      d.vector[1] + induced[1] * 0.4,
-      d.vector[2] + induced[2] * 0.4,
-    ] as Vec3,
-  }))
+  const bondDipoles = base.bondDipoles.map((d) => {
+    const bondWorld = rotateLocal(d.vector, placement.rotation)
+    return {
+      ...d,
+      vector: [
+        bondWorld[0] + induced[0] * 0.4,
+        bondWorld[1] + induced[1] * 0.4,
+        bondWorld[2] + induced[2] * 0.4,
+      ] as Vec3,
+    }
+  })
 
   const netMagnitude = Math.hypot(...worldNet)
   return {

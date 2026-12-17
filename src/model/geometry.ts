@@ -175,15 +175,65 @@ export function resolveMolecule(
   return { def, atoms, bonds, positions }
 }
 
-/** Measured angles at the central atom between each pair of bonded ligands. */
-export function measuredAngles(resolved: ResolvedMolecule): number[] {
+/** Atom with the most bonds (prefer non-H, then higher bond-order sum, then catalog center). */
+export function highestConnectivityAtom(
+  resolved: ResolvedMolecule,
+): number {
+  const { atoms, bonds, def } = resolved
+  if (!atoms.length) return 0
+  let best = def.centralAtom
+  let bestScore = -1
+  for (const atom of atoms) {
+    let nBonds = 0
+    let orderSum = 0
+    for (const b of bonds) {
+      if (b.a === atom.index || b.b === atom.index) {
+        nBonds += 1
+        orderSum += b.order
+      }
+    }
+    const nonH = atom.element !== 'H' ? 1 : 0
+    const isCenter = atom.index === def.centralAtom ? 1 : 0
+    const score = nBonds * 1_000 + orderSum * 100 + nonH * 10 + isCenter
+    if (score > bestScore) {
+      bestScore = score
+      best = atom.index
+    }
+  }
+  return best
+}
+
+/**
+ * Focus atom for geometry reporting: the selection when valid, otherwise the
+ * highest-connectivity (central) atom.
+ */
+export function geometryFocusAtom(
+  resolved: ResolvedMolecule,
+  selectedAtom: number | null,
+): number {
+  if (
+    selectedAtom !== null &&
+    resolved.atoms.some((a) => a.index === selectedAtom)
+  ) {
+    return selectedAtom
+  }
+  return highestConnectivityAtom(resolved)
+}
+
+/** Measured angles at `center` (defaults to catalog central atom) between ligand pairs. */
+export function measuredAngles(
+  resolved: ResolvedMolecule,
+  center: number = resolved.def.centralAtom,
+): number[] {
   const { def, positions, bonds } = resolved
-  const c = def.centralAtom
+  const c = center
   const ligands = bonds
     .filter((b) => b.a === c || b.b === c)
     .map((b) => (b.a === c ? b.b : b.a))
 
-  if (ligands.length < 2) return def.bondAngles
+  if (ligands.length < 2) {
+    return c === def.centralAtom ? def.bondAngles : []
+  }
 
   const angles: number[] = []
   for (let i = 0; i < ligands.length; i++) {
@@ -195,7 +245,11 @@ export function measuredAngles(resolved: ResolvedMolecule): number[] {
       )
     }
   }
-  return angles.length ? angles : def.bondAngles
+  return angles.length
+    ? angles
+    : c === def.centralAtom
+      ? def.bondAngles
+      : []
 }
 
 export function formatAngleList(angles: number[]): string {
