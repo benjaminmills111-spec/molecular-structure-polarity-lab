@@ -1276,15 +1276,17 @@ export function bindControls(
             <button type="button" class="tool-btn builder-study-viz" data-builder-load-viz ${canLoad ? '' : 'disabled'}>
               Visualizer
             </button>
-            <button type="button" class="tool-btn" data-builder-load-induced="A"
-              title="Load this structure as Molecule A (${imfLoadLabelA}) in the IMF Visualizer"
+            <button type="button" class="tool-btn builder-study-imf" data-builder-load-induced="A"
+              title="Load your build as Molecule A in the IMF Visualizer (currently ${imfLoadLabelA})"
               ${canLoad ? '' : 'disabled'}>
-              IMF · A · ${imfLoadLabelA}
+              <span class="builder-study-imf-action">IMF · Load as A</span>
+              <span class="builder-study-imf-slot">now ${imfLoadLabelA}</span>
             </button>
-            <button type="button" class="tool-btn" data-builder-load-induced="B"
-              title="Load this structure as Molecule B (${imfLoadLabelB}) in the IMF Visualizer"
+            <button type="button" class="tool-btn builder-study-imf" data-builder-load-induced="B"
+              title="Load your build as Molecule B in the IMF Visualizer (currently ${imfLoadLabelB})"
               ${canLoad ? '' : 'disabled'}>
-              IMF · B · ${imfLoadLabelB}
+              <span class="builder-study-imf-action">IMF · Load as B</span>
+              <span class="builder-study-imf-slot">now ${imfLoadLabelB}</span>
             </button>
           </div>
         </section>
@@ -1298,7 +1300,7 @@ export function bindControls(
           </label>
           ${
             overlaysHtml
-              ? `<div class="toggles">${overlaysHtml}</div>`
+              ? `<span class="field-label overlay-toggles-label">Overlays</span><div class="toggles">${overlaysHtml}</div>`
               : ''
           }
         </section>
@@ -1377,7 +1379,7 @@ export function bindControls(
         </label>
         ${
           overlaysHtml
-            ? `<div class="toggles">${overlaysHtml}</div>`
+            ? `<span class="field-label overlay-toggles-label">Overlays</span><div class="toggles">${overlaysHtml}</div>`
             : ''
         }
       </section>

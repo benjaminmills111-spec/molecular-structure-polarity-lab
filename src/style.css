@@ -870,8 +870,14 @@ select {
 }
 
 /* Keep overlay checkboxes clear of the cloud slider's "Hidden" end label */
-.slider-field.compact + .toggles {
+.slider-field.compact + .toggles,
+.slider-field.compact + .overlay-toggles-label {
   margin-top: 14px;
+}
+
+.overlay-toggles-label {
+  display: block;
+  margin-bottom: 8px;
 }
 
 .slider-field.compact .field-label {
@@ -1260,6 +1266,26 @@ select {
 
 .builder-history-study .builder-study-viz {
   grid-column: 1 / -1;
+}
+
+.builder-study-imf {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  line-height: 1.15;
+  padding-block: 8px;
+}
+
+.builder-study-imf-action {
+  font-weight: 700;
+}
+
+.builder-study-imf-slot {
+  font-size: 0.72em;
+  font-weight: 500;
+  opacity: 0.72;
 }
 
 .builder-actions {

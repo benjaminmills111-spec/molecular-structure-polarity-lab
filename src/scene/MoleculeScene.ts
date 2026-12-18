@@ -1156,20 +1156,56 @@ export class MoleculeScene {
             this.bondMeshes.push(m)
           }
         }
+      }
+    }
 
-        if (showMeasures && overlays.bondLengths) {
-          const mid = midpoint(
-            resolved.atoms[bond.a].position,
-            resolved.atoms[bond.b].position,
-          )
-          const el = document.createElement('div')
-          el.className = 'measure-label'
-          el.textContent = `${bond.length.toFixed(2)} Å`
-          const obj = new CSS2DObject(el)
-          obj.position.copy(posOf(mid))
-          obj.position.y += 0.28
-          parent.add(obj)
+    if (showMeasures && overlays.bondLengths) {
+      const space = representation === 'spaceFill'
+      // When dipoles are also on, park length labels on the opposite side of the bond.
+      const dodgeDipoles = !space && overlays.bondDipoles
+      let centroid: THREE.Vector3 | null = null
+      if (dodgeDipoles) {
+        let cx = 0
+        let cy = 0
+        let cz = 0
+        for (const atom of resolved.atoms) {
+          const p = posOf(atom.position)
+          cx += p.x
+          cy += p.y
+          cz += p.z
         }
+        const n = Math.max(1, resolved.atoms.length)
+        centroid = new THREE.Vector3(cx / n, cy / n, cz / n)
+      }
+      for (const bond of resolved.bonds) {
+        const aPos = posOf(resolved.atoms[bond.a].position)
+        const bPos = posOf(resolved.atoms[bond.b].position)
+        const midWorld = aPos.clone().lerp(bPos, 0.5)
+        const el = document.createElement('div')
+        el.className = 'measure-label'
+        el.textContent = `${bond.length.toFixed(2)} Å`
+        const obj = new CSS2DObject(el)
+        if (space) {
+          // Float above the VdW overlap at the bond mid so labels stay readable.
+          const r = Math.max(
+            this.atomDisplayRadius(resolved.atoms[bond.a].element, representation),
+            this.atomDisplayRadius(resolved.atoms[bond.b].element, representation),
+          )
+          obj.position.set(midWorld.x, midWorld.y + r * 0.4 + 0.22, midWorld.z)
+        } else if (dodgeDipoles && centroid) {
+          const bondDir = bPos.clone().sub(aPos)
+          if (bondDir.lengthSq() < 1e-8) {
+            obj.position.set(midWorld.x, midWorld.y + 0.28, midWorld.z)
+          } else {
+            bondDir.normalize()
+            const liftDir = this.bondLateralLiftDir(midWorld, bondDir, centroid)
+            // Opposite side from bond dipoles (which lift +liftDir).
+            obj.position.copy(midWorld).addScaledVector(liftDir, -0.48)
+          }
+        } else {
+          obj.position.set(midWorld.x, midWorld.y + 0.28, midWorld.z)
+        }
+        parent.add(obj)
       }
     }
 
@@ -1240,9 +1276,25 @@ export class MoleculeScene {
     this.attachTarget = this.root
   }
 
+  /** Unit direction off a bond, preferring away from the molecule centroid. */
+  private bondLateralLiftDir(
+    mid: THREE.Vector3,
+    bondDir: THREE.Vector3,
+    centroid: THREE.Vector3,
+  ): THREE.Vector3 {
+    const away = mid.clone().sub(centroid)
+    let liftDir = away.clone().addScaledVector(bondDir, -away.dot(bondDir))
+    if (liftDir.lengthSq() < 1e-8) {
+      liftDir = new THREE.Vector3(0, 1, 0).cross(bondDir)
+      if (liftDir.lengthSq() < 1e-8) liftDir = new THREE.Vector3(1, 0, 0).cross(bondDir)
+    }
+    return liftDir.normalize()
+  }
+
   /**
-   * Bond dipoles float just outside each polar bond (δ+ → δ−). Along-bond
-   * placement stays between the atom surfaces so tips don't enter spheres.
+   * Bond dipoles float just outside each polar bond (δ+ → δ−). Ball-and-stick
+   * keeps them between atom surfaces along the bond; space-fill floats them
+   * beside the bond mid (VdW spheres overlap, so an along-bond span is empty).
    */
   private addBondDipoleOverlays(
     mol: SceneMolecule,
@@ -1250,7 +1302,7 @@ export class MoleculeScene {
     representation: Representation,
   ) {
     const space = representation === 'spaceFill'
-    const clear = space ? 0.1 : 0.08
+    const clear = 0.08
     let cx = 0
     let cy = 0
     let cz = 0
@@ -1274,19 +1326,29 @@ export class MoleculeScene {
       const bondLen = bond.length()
       if (bondLen < 1e-4) continue
       const dir = bond.normalize()
-
-      // Lift off the stick, preferring the side away from the molecule center.
-      const away = mid.clone().sub(centroid)
-      let liftDir = away.clone().addScaledVector(dir, -away.dot(dir))
-      if (liftDir.lengthSq() < 1e-8) {
-        liftDir = new THREE.Vector3(0, 1, 0).cross(dir)
-        if (liftDir.lengthSq() < 1e-8) liftDir = new THREE.Vector3(1, 0, 0).cross(dir)
-      }
-      liftDir.normalize()
-      const lift = space ? 0.48 : 0.3
+      const liftDir = this.bondLateralLiftDir(mid, dir, centroid)
 
       const rPos = this.atomDisplayRadius(posAtom.element, representation)
       const rNeg = this.atomDisplayRadius(negAtom.element, representation)
+
+      if (space) {
+        // VdW spheres overlap along covalent bonds — place beside the mid.
+        const desired = Math.min(
+          bondLen * 0.65,
+          Math.max(0.55, 0.55 + bd.magnitude * SCALE * 0.35),
+        )
+        const shaftHalf = desired * 0.5
+        // Clear the nearer sphere surface at the arrow tip farthest from mid.
+        const clearMid = Math.max(
+          Math.sqrt(Math.max(0, rPos * rPos - shaftHalf * shaftHalf)),
+          Math.sqrt(Math.max(0, rNeg * rNeg - shaftHalf * shaftHalf)),
+        )
+        const lift = clearMid + 0.22
+        const center = mid.clone().addScaledVector(liftDir, lift)
+        this.addBondDipoleArrow(center, dir, desired, true)
+        continue
+      }
+
       // Along-bond span between atom surfaces (lateral = along the bond).
       const startDist = rPos + clear
       const endDist = bondLen - (rNeg + clear)
@@ -1301,8 +1363,8 @@ export class MoleculeScene {
       const axisCenter = pos
         .clone()
         .addScaledVector(dir, startDist + pad + desired * 0.5)
-      const center = axisCenter.addScaledVector(liftDir, lift)
-      this.addBondDipoleArrow(center, dir, desired, space)
+      const center = axisCenter.addScaledVector(liftDir, 0.3)
+      this.addBondDipoleArrow(center, dir, desired, false)
     }
   }
 
