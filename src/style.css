@@ -89,8 +89,8 @@ body {
   flex-shrink: 0;
   display: grid;
   place-items: center;
-  filter: drop-shadow(0 0 10px rgba(45, 226, 197, 0.28))
-    drop-shadow(0 6px 14px rgba(0, 0, 0, 0.4));
+  filter: drop-shadow(0 0 12px rgba(45, 226, 197, 0.32))
+    drop-shadow(0 4px 12px rgba(0, 0, 0, 0.45));
 }
 
 .brand-mark svg {
@@ -205,6 +205,31 @@ body {
   z-index: 2;
 }
 
+.viewport-mode-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 3;
+  font-family: var(--mono);
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  background: rgba(13, 25, 32, 0.55);
+  backdrop-filter: blur(4px);
+  border: 1px solid rgba(45, 78, 94, 0.55);
+  border-radius: 6px;
+  padding: 3px 7px;
+  box-shadow: none;
+  pointer-events: none;
+  opacity: 0.85;
+}
+
+.viewport-mode-badge[hidden] {
+  display: none;
+}
+
 .viewport-hint {
   position: absolute;
   left: 12px;
@@ -220,6 +245,45 @@ body {
   padding: 6px 12px;
   box-shadow: 0 2px 0 rgba(26, 46, 42, 0.06);
   pointer-events: none;
+}
+
+.viewport-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 48px;
+  z-index: 4;
+  max-width: min(340px, calc(100% - 24px));
+  transform: translateX(-50%) translateY(6px);
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+  color: #ffe8e6;
+  background: rgba(58, 22, 24, 0.92);
+  backdrop-filter: blur(8px);
+  border: 1.5px solid rgba(255, 107, 107, 0.45);
+  border-radius: 10px;
+  padding: 8px 14px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s ease;
+}
+
+.viewport-toast.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.viewport-toast.is-leaving {
+  opacity: 0;
+  transform: translateX(-50%) translateY(4px);
+}
+
+.viewport-toast[hidden] {
+  display: none;
 }
 
 .scale-ruler {
@@ -639,6 +703,11 @@ select {
   margin-bottom: 6px;
 }
 
+/* Keep overlay checkboxes clear of the cloud slider's "Hidden" end label */
+.slider-field.compact + .toggles {
+  margin-top: 14px;
+}
+
 .slider-field.compact .field-label {
   font-size: 0.78rem;
   display: flex;
@@ -1038,8 +1107,24 @@ select {
   gap: 6px;
 }
 
+.builder-tools-3 [data-builder-fill-h],
+.builder-tools-3 [data-builder-replace] {
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.builder-tools-3 [data-builder-replace] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.builder-view-btn {
+  width: 100%;
+}
+
 .builder-actions .builder-tools-2,
-.builder-actions .builder-tools-3 {
+.builder-actions .builder-tools-3,
+.builder-actions .builder-view-btn {
   margin-top: 0;
 }
 
@@ -1342,6 +1427,18 @@ select {
   border-color: #2d4e5e;
   color: var(--ink);
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);
+}
+
+.viewport-toast {
+  color: #ffd4d0;
+  background: rgba(52, 18, 22, 0.94);
+  border-color: rgba(255, 107, 107, 0.5);
+}
+
+.viewport-mode-badge {
+  background: rgba(13, 25, 32, 0.5);
+  border-color: rgba(45, 78, 94, 0.5);
+  color: var(--ink-muted);
 }
 
 .control-block h2 {
@@ -2171,6 +2268,13 @@ select {
   opacity: 0.72;
 }
 
+.builder-bond-controls {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  justify-items: center;
+}
+
 .builder-bond-strip {
   display: grid;
   grid-template-columns: repeat(3, 30px);
@@ -2182,6 +2286,16 @@ select {
   font-size: 0.9rem;
   font-weight: 700;
   line-height: 1;
+}
+
+.builder-bond-hint {
+  margin: 0;
+  max-width: 96px;
+  font-size: 0.66rem;
+  line-height: 1.25;
+  text-align: center;
+  color: var(--ink-muted);
+  opacity: 0.8;
 }
 
 .lab.builder-mode .control-block {

@@ -31,6 +31,7 @@ import {
 import type { InteractionResult } from '../model/interaction'
 import type { PolarityResult } from '../model/polarity'
 import {
+  cloudOpacityForState,
   isBuilderMode,
   isInducedMode,
   isVisualizerMode,
@@ -116,6 +117,11 @@ const OVERLAY_META: { key: keyof OverlayState; label: string; modes: LabMode[] }
       modes: ['polarity', 'induced', 'builder'],
     },
     {
+      key: 'bondDipoles',
+      label: 'Bond dipoles',
+      modes: ['polarity'],
+    },
+    {
       key: 'netDipole',
       label: 'Net dipole',
       modes: ['polarity', 'induced', 'builder'],
@@ -132,6 +138,11 @@ const TOOL_META: { id: BuilderTool; label: string; hint: string }[] = [
     id: 'bond',
     label: 'Bond',
     hint: 'Click an atom to bond it to the selection · Esc or click Bond again to cancel',
+  },
+  {
+    id: 'view',
+    label: 'View',
+    hint: 'Drag the molecule to rotate · Drag empty space to pan · Click an atom to select · Esc or click View again to exit',
   },
   {
     id: 'delete',
@@ -479,34 +490,57 @@ export function mountShell(app: HTMLElement): {
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
               <defs>
-                <linearGradient id="brand-tile" x1="4" y1="2" x2="38" y2="40" gradientUnits="userSpaceOnUse">
-                  <stop stop-color="#1a3a44"/>
-                  <stop offset="1" stop-color="#0a161c"/>
+                <linearGradient id="brand-tile" x1="4" y1="2" x2="36" y2="38" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#243d4a"/>
+                  <stop offset=".55" stop-color="#13222b"/>
+                  <stop offset="1" stop-color="#0a1419"/>
                 </linearGradient>
-                <radialGradient id="brand-cloud" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(20 17) rotate(90) scale(16 14)">
+                <linearGradient id="brand-sheen" x1="8" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#fff" stop-opacity=".14"/>
+                  <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+                </linearGradient>
+                <radialGradient id="brand-haze" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(20 23) scale(17 14)">
+                  <stop stop-color="#2de2c5" stop-opacity=".62"/>
+                  <stop offset=".4" stop-color="#19c7ab" stop-opacity=".22"/>
+                  <stop offset="1" stop-color="#409cff" stop-opacity="0"/>
+                </radialGradient>
+                <radialGradient id="brand-core-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(20 21.5) scale(9)">
                   <stop stop-color="#2de2c5" stop-opacity=".55"/>
-                  <stop offset=".55" stop-color="#19c7ab" stop-opacity=".18"/>
-                  <stop offset="1" stop-color="#19c7ab" stop-opacity="0"/>
+                  <stop offset="1" stop-color="#2de2c5" stop-opacity="0"/>
                 </radialGradient>
-                <linearGradient id="brand-bond" x1="11" y1="12" x2="29" y2="28" gradientUnits="userSpaceOnUse">
-                  <stop stop-color="#7af0d8"/>
-                  <stop offset="1" stop-color="#ffd166" stop-opacity=".85"/>
-                </linearGradient>
-                <radialGradient id="brand-core" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(18.5 16.5) scale(6)">
+                <radialGradient id="brand-o" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(17.6 18.8) scale(7.5)">
+                  <stop stop-color="#f4fffc"/>
+                  <stop offset=".28" stop-color="#5ff0d4"/>
+                  <stop offset=".7" stop-color="#14b89a"/>
+                  <stop offset="1" stop-color="#086657"/>
+                </radialGradient>
+                <radialGradient id="brand-h1" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(9.2 10.6) scale(3.8)">
                   <stop stop-color="#ffffff"/>
-                  <stop offset=".35" stop-color="#9ff5e6"/>
+                  <stop offset=".55" stop-color="#d7ebe7"/>
+                  <stop offset="1" stop-color="#7a9a96"/>
+                </radialGradient>
+                <radialGradient id="brand-h2" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(27.6 10.8) scale(3.8)">
+                  <stop stop-color="#ffffff"/>
+                  <stop offset=".55" stop-color="#d7ebe7"/>
+                  <stop offset="1" stop-color="#7a9a96"/>
+                </radialGradient>
+                <linearGradient id="brand-bond" x1="10" y1="11" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#e8fff9"/>
+                  <stop offset=".45" stop-color="#2de2c5"/>
                   <stop offset="1" stop-color="#0e8a76"/>
-                </radialGradient>
-                <radialGradient id="brand-h" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(10.2 10.2) scale(3.8)">
-                  <stop stop-color="#ffffff"/>
-                  <stop offset="1" stop-color="#b7d4cf"/>
-                </radialGradient>
-                <radialGradient id="brand-gold" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(27.4 26.2) scale(4.2)">
-                  <stop stop-color="#ffe9a8"/>
-                  <stop offset="1" stop-color="#e6a817"/>
-                </radialGradient>
-                <filter id="brand-glow" x="-40%" y="-40%" width="180%" height="180%">
-                  <feGaussianBlur stdDeviation="1.4" result="b"/>
+                </linearGradient>
+                <linearGradient id="brand-ring-a" x1="6" y1="8" x2="34" y2="32" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#2de2c5" stop-opacity=".75"/>
+                  <stop offset=".5" stop-color="#409cff" stop-opacity=".25"/>
+                  <stop offset="1" stop-color="#2de2c5" stop-opacity="0"/>
+                </linearGradient>
+                <linearGradient id="brand-ring-b" x1="32" y1="8" x2="8" y2="34" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#ffd166" stop-opacity=".55"/>
+                  <stop offset=".55" stop-color="#ffd166" stop-opacity=".12"/>
+                  <stop offset="1" stop-color="#ffd166" stop-opacity="0"/>
+                </linearGradient>
+                <filter id="brand-soft" x="-40%" y="-40%" width="180%" height="180%">
+                  <feGaussianBlur stdDeviation="1.05" result="b"/>
                   <feMerge>
                     <feMergeNode in="b"/>
                     <feMergeNode in="SourceGraphic"/>
@@ -514,20 +548,27 @@ export function mountShell(app: HTMLElement): {
                 </filter>
               </defs>
               <rect width="40" height="40" rx="12" fill="url(#brand-tile)"/>
-              <rect x=".75" y=".75" width="38.5" height="38.5" rx="11.25" stroke="#2de2c5" stroke-opacity=".28"/>
-              <circle cx="20" cy="17" r="15" fill="url(#brand-cloud)"/>
-              <ellipse cx="20" cy="20" rx="13.5" ry="5.2" stroke="#2de2c5" stroke-opacity=".35" stroke-width="1" transform="rotate(-28 20 20)"/>
-              <ellipse cx="20" cy="20" rx="13.5" ry="5.2" stroke="#ffd166" stroke-opacity=".22" stroke-width="1" transform="rotate(38 20 20)"/>
-              <g filter="url(#brand-glow)">
-                <path d="M11.2 11.5L18.6 17.4L28.2 27.2" stroke="url(#brand-bond)" stroke-width="2.4" stroke-linecap="round"/>
-                <path d="M28.4 11.8L21.2 17.2" stroke="url(#brand-bond)" stroke-width="2.4" stroke-linecap="round"/>
-                <circle cx="11" cy="11" r="3.5" fill="url(#brand-h)"/>
-                <circle cx="29" cy="11.2" r="3.5" fill="url(#brand-h)"/>
-                <circle cx="29.2" cy="28" r="3.9" fill="url(#brand-gold)"/>
-                <circle cx="19.5" cy="17.5" r="5" fill="url(#brand-core)"/>
+              <rect x="1" y="1" width="38" height="38" rx="11" stroke="#2de2c5" stroke-opacity=".28"/>
+              <path d="M12 1.2h16c6 0 10.8 4.8 10.8 10.8V14c-4-8-12-11.5-20.8-11.5C12.5 2.5 12 1.8 12 1.2Z" fill="url(#brand-sheen)"/>
+              <circle cx="20" cy="23" r="15.5" fill="url(#brand-haze)"/>
+              <ellipse cx="20" cy="20.5" rx="14.2" ry="5.2" stroke="url(#brand-ring-a)" stroke-width="1.25" transform="rotate(-34 20 20.5)"/>
+              <ellipse cx="20" cy="20.5" rx="12.4" ry="4.4" stroke="url(#brand-ring-b)" stroke-width="1" transform="rotate(48 20 20.5)"/>
+              <circle cx="20" cy="21.5" r="8.5" fill="url(#brand-core-glow)"/>
+              <g filter="url(#brand-soft)">
+                <path d="M10.8 12L19.1 20.8" stroke="url(#brand-bond)" stroke-width="2.35" stroke-linecap="round"/>
+                <path d="M29.4 12.2L20.9 20.8" stroke="url(#brand-bond)" stroke-width="2.35" stroke-linecap="round"/>
+                <circle cx="10.6" cy="11.3" r="3.45" fill="url(#brand-h1)"/>
+                <circle cx="29.5" cy="11.5" r="3.45" fill="url(#brand-h2)"/>
+                <circle cx="20" cy="21.6" r="5.55" fill="url(#brand-o)"/>
               </g>
-              <circle cx="17.8" cy="15.6" r="1.35" fill="#fff" fill-opacity=".75"/>
-              <circle cx="27.8" cy="26.5" r="1" fill="#fff" fill-opacity=".55"/>
+              <circle cx="17.6" cy="19.2" r="1.55" fill="#fff" fill-opacity=".82"/>
+              <circle cx="18.8" cy="20.6" r=".55" fill="#fff" fill-opacity=".45"/>
+              <circle cx="9.6" cy="10.2" r=".7" fill="#fff" fill-opacity=".75"/>
+              <circle cx="28.5" cy="10.4" r=".7" fill="#fff" fill-opacity=".75"/>
+              <circle cx="24.2" cy="26.4" r="1.05" fill="#ffd166" fill-opacity=".9"/>
+              <circle cx="24.2" cy="26.4" r="2.1" fill="#ffd166" fill-opacity=".18"/>
+              <circle cx="7.2" cy="22.5" r=".55" fill="#2de2c5" fill-opacity=".7"/>
+              <circle cx="33.2" cy="19.8" r=".45" fill="#409cff" fill-opacity=".65"/>
             </svg>
           </span>
           <div>
@@ -542,6 +583,8 @@ export function mountShell(app: HTMLElement): {
         <aside class="panel panel-left" id="panel-left"></aside>
         <main class="viewport">
           <div class="canvas-host" id="canvas-host"></div>
+          <div class="viewport-mode-badge" id="viewport-mode-badge" hidden>View</div>
+          <div class="viewport-toast" id="viewport-toast" hidden role="status" aria-live="polite"></div>
           <div class="viewport-hint" id="viewport-hint">Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect</div>
           <div class="scale-ruler" id="scale-ruler" aria-label="Vertical distance scale"></div>
           <div class="legend" id="legend" hidden>
@@ -578,6 +621,7 @@ export function bindControls(
   const tabs = app.querySelector('#mode-tabs')!
   const legend = app.querySelector('#legend') as HTMLElement
   const hint = app.querySelector('#viewport-hint') as HTMLElement
+  const modeBadge = app.querySelector('#viewport-mode-badge') as HTMLElement
   const root = app.querySelector('#lab-root')!
 
   tabs.innerHTML = TOP_TAB_ORDER.map(
@@ -885,14 +929,26 @@ export function bindControls(
       btn.setAttribute('aria-selected', String(on))
     })
 
-    const showLegend = state.overlays.enColors || state.cloudOpacity > 0.05
+    const cloudOpacity = cloudOpacityForState(state)
+    const showLegend = state.overlays.enColors || cloudOpacity > 0.05
     legend.hidden = !showLegend
     legend.toggleAttribute('hidden', !showLegend)
     legend.style.display = showLegend ? 'flex' : 'none'
 
+    const viewActive = builder && state.builder.tool === 'view'
+    const bondActive = builder && state.builder.tool === 'bond'
+    const modeBadgeLabel = viewActive ? 'View' : bondActive ? 'Bond' : ''
+    modeBadge.hidden = !modeBadgeLabel
+    modeBadge.toggleAttribute('hidden', !modeBadgeLabel)
+    modeBadge.textContent = modeBadgeLabel
+
     if (builder) {
       const tool = TOOL_META.find((t) => t.id === state.builder.tool)
-      hint.textContent = `${tool?.hint ?? ''} · Drag to rotate · Scroll to zoom`
+      if (viewActive) {
+        hint.textContent = `${tool?.hint ?? ''} · Scroll to zoom`
+      } else {
+        hint.textContent = `${tool?.hint ?? ''} · Drag to orbit · Scroll to zoom`
+      }
     } else if (induced) {
       hint.textContent =
         'Drag a molecule to rotate (Shift-drag to roll) · Scroll to zoom · Click an atom to select'
@@ -1008,7 +1064,9 @@ export function bindControls(
                 ? bondFromReady
                   ? `Click an atom to bond it to selected ${selectedAtom?.element ?? 'atom'} (order ${state.builder.bondOrder}). Esc or click Bond again to cancel.`
                   : 'Select an atom first, then click another to bond them. Esc or click Bond again to cancel.'
-                : 'Add grows from the highlighted central atom. Replace swaps the selected atom.'
+                : state.builder.tool === 'view'
+                  ? 'Drag the molecule to rotate it. Drag empty space to pan. Click an atom to select. Esc or click View again to exit.'
+                  : 'Add grows from the highlighted central atom. Replace swaps the selected atom.'
           }</p>
           ${paletteHtml(activePaletteEl)}
           <div class="builder-add-row ${hasCentral ? 'has-bonds' : ''}">
@@ -1018,13 +1076,20 @@ export function bindControls(
             ${
               hasCentral
                 ? `
-            <div class="builder-bond-strip" role="group" aria-label="Bond order">
-              <button type="button" class="tool-btn ${state.builder.bondOrder === 1 ? 'active' : ''}"
-                data-builder-bond-order="1" title="Single bond (click any bond in 3D to cycle)">—</button>
-              <button type="button" class="tool-btn ${state.builder.bondOrder === 2 ? 'active' : ''}"
-                data-builder-bond-order="2" title="Double bond (click any bond in 3D to cycle)">=</button>
-              <button type="button" class="tool-btn ${state.builder.bondOrder === 3 ? 'active' : ''}"
-                data-builder-bond-order="3" title="Triple bond (click any bond in 3D to cycle)">≡</button>
+            <div class="builder-bond-controls">
+              <div class="builder-bond-strip" role="group" aria-label="Bond order">
+                <button type="button" class="tool-btn ${state.builder.bondOrder === 1 ? 'active' : ''}"
+                  data-builder-bond-order="1" title="Single bond (click any bond in 3D to cycle)">—</button>
+                <button type="button" class="tool-btn ${state.builder.bondOrder === 2 ? 'active' : ''}"
+                  data-builder-bond-order="2" title="Double bond (click any bond in 3D to cycle)">=</button>
+                <button type="button" class="tool-btn ${state.builder.bondOrder === 3 ? 'active' : ''}"
+                  data-builder-bond-order="3" title="Triple bond (click any bond in 3D to cycle)">≡</button>
+              </div>
+              ${
+                state.builder.bonds.length > 0
+                  ? `<p class="builder-bond-hint">Click a bond in 3D to cycle</p>`
+                  : ''
+              }
             </div>`
                 : ''
             }
@@ -1035,7 +1100,7 @@ export function bindControls(
           </label>
           <div class="builder-actions">
             <div class="builder-tools-3">
-              <button type="button" class="tool-btn ${state.builder.tool === 'bond' ? 'active' : ''}"
+              <button type="button" class="tool-btn builder-icon-btn ${state.builder.tool === 'bond' ? 'active' : ''}"
                 data-builder-tool="bond"
                 title="${
                   state.builder.tool === 'bond'
@@ -1046,14 +1111,45 @@ export function bindControls(
                 }"
                 ${
                   state.builder.tool === 'bond' || hasSelection ? '' : 'disabled'
-                }>Bond</button>
-              <button type="button" class="tool-btn" data-builder-fill-h
+                }>
+                <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="3.5" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                  <circle cx="12.5" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                  <path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M5.5 8h5"/>
+                </svg>
+                Bond
+              </button>
+              <button type="button" class="tool-btn builder-icon-btn" data-builder-fill-h
                 title="Saturate open valences with hydrogens"
-                ${neededH > 0 ? '' : 'disabled'}>Fill H${neededH > 0 ? ` (+${neededH})` : ''}</button>
+                ${neededH > 0 ? '' : 'disabled'}>
+                <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                    d="M3.2 3.2v9.6M8.2 3.2v9.6M3.2 8h5"/>
+                  <path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"
+                    d="M12.2 4.2v5M9.7 6.7h5"/>
+                </svg>
+                Fill H${neededH > 0 ? ` (+${neededH})` : ''}
+              </button>
               <button type="button" class="tool-btn" data-builder-replace
                 title="${replaceTitle}"
                 ${canReplace ? '' : 'disabled'}>Replace → ${activePaletteEl}</button>
             </div>
+            <button type="button" class="tool-btn builder-icon-btn builder-view-btn ${state.builder.tool === 'view' ? 'active' : ''}"
+              data-builder-tool="view"
+              title="${
+                state.builder.tool === 'view'
+                  ? 'Exit View mode'
+                  : 'Rotate the molecule and pan the viewer'
+              }">
+              <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"
+                  d="M8 2.5v1.6M8 11.9v1.6M2.5 8h1.6M11.9 8h1.6"/>
+                <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"
+                  d="M11.2 3.6 12.6 3.2 12.2 4.6M4.8 12.4 3.4 12.8 3.8 11.4"/>
+              </svg>
+              View
+            </button>
             <div class="builder-tools-2">
               <button type="button" class="tool-btn builder-icon-btn" data-builder-undo ${canUndo ? '' : 'disabled'}>
                 <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -1075,8 +1171,8 @@ export function bindControls(
             <div class="builder-tools-2">
               <button type="button" class="tool-btn danger-btn"
                 data-builder-delete-selected
-                title="${hasSelection ? 'Delete the selected atom and its disconnected substituents' : 'Select an atom to delete'}"
-                ${hasSelection ? '' : 'disabled'}>Delete ${selectedAtom ? selectedAtom.element : 'atom'}</button>
+                title="${hasSelection ? 'Removes this atom and anything that would disconnect with it' : 'Select an atom to delete'}"
+                ${hasSelection ? '' : 'disabled'}>${hasSelection && selectedAtom ? `Delete ${selectedAtom.element} + branch` : 'Delete'}</button>
               <button type="button" class="tool-btn danger-btn builder-icon-btn"
                 data-builder-clear
                 title="Remove every atom and start over"
@@ -1113,8 +1209,8 @@ export function bindControls(
         <section class="control-block">
           <h2>View &amp; Overlays</h2>
           <label class="field slider-field">
-            <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(state.cloudOpacity * 100)}%</strong></span>
-            <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${state.cloudOpacity}" aria-label="Electron cloud visibility" />
+            <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(cloudOpacity * 100)}%</strong></span>
+            <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${cloudOpacity}" aria-label="Electron cloud visibility" />
             <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
           </label>
           ${
@@ -1192,8 +1288,8 @@ export function bindControls(
           </select>
         </label>
         <label class="field slider-field compact">
-          <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(state.cloudOpacity * 100)}%</strong></span>
-          <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${state.cloudOpacity}" aria-label="Electron cloud visibility" />
+          <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(cloudOpacity * 100)}%</strong></span>
+          <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${cloudOpacity}" aria-label="Electron cloud visibility" />
           <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
         </label>
         ${

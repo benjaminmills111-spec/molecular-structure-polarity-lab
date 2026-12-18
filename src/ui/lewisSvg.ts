@@ -228,14 +228,37 @@ function buildAdj(
   return adj
 }
 
+/** Centroid of placed ring atoms (for outward H placement). */
+function ringCentroid(pos: Map<number, Pt>, ringSet: Set<number>): Pt | null {
+  let x = 0
+  let y = 0
+  let n = 0
+  for (const idx of ringSet) {
+    const p = pos.get(idx)
+    if (!p) continue
+    x += p.x
+    y += p.y
+    n++
+  }
+  if (!n) return null
+  return { x: x / n, y: y / n }
+}
+
+/** Angle from ring center through the atom — exterior radial for cyclic drawings. */
+function outwardAngle(pp: Pt, centroid: Pt): number {
+  return Math.atan2(pp.y - centroid.y, pp.x - centroid.x)
+}
+
 /**
  * Seat hydrogens with textbook local geometry around the heavy skeleton.
  * Methyl = fan opposite the bond; methylene = one H in each side gap.
+ * Ring atoms keep H outside the ring (never packed into the interior wedge).
  */
 function placeHydrogens(
   atoms: ResolvedMolecule['atoms'],
   bonds: ResolvedMolecule['bonds'],
   pos: Map<number, Pt>,
+  ringSet: Set<number> = new Set(),
 ): void {
   const byParent = new Map<number, number[]>()
   for (const a of atoms) {
@@ -258,6 +281,7 @@ function placeHydrogens(
   }
 
   const atomByIndex = new Map(atoms.map((a) => [a.index, a]))
+  const centroid = ringSet.size ? ringCentroid(pos, ringSet) : null
   const overlaps = (pt: Pt, parent: number, ignore: Set<number>) => {
     for (const [idx, q] of pos) {
       if (idx === parent || ignore.has(idx)) continue
@@ -285,11 +309,14 @@ function placeHydrogens(
       occupied.push(Math.atan2(op.y - pp.y, op.x - pp.x))
     }
 
-    const hAngles = hydrogenAngles(
-      occupied,
-      hydrogens.length,
-      parentAtom?.lonePairs ?? 0,
-    )
+    const onRing = ringSet.has(parent) && centroid !== null
+    const hAngles = onRing
+      ? ringHydrogenAngles(occupied, hydrogens.length, pp, centroid!)
+      : hydrogenAngles(
+          occupied,
+          hydrogens.length,
+          parentAtom?.lonePairs ?? 0,
+        )
     const reach = Math.max(H_BOND, radiusForAngles([...occupied, ...hAngles]))
     const placedH = new Set<number>()
 
@@ -299,7 +326,7 @@ function placeHydrogens(
       let pt = { x: pp.x + Math.cos(ang) * r, y: pp.y + Math.sin(ang) * r }
 
       if (overlaps(pt, parent, placedH)) {
-        // Rotate first; only lengthen a little — avoids stretched weird bonds.
+        // Prefer rotating within the exterior; avoid stretching into the ring.
         const tryAngles = [
           ang,
           ang - deg(12),
@@ -311,6 +338,7 @@ function placeHydrogens(
         ]
         let resolved = false
         for (const a of tryAngles) {
+          if (onRing && centroid && isTowardCentroid(a, pp, centroid)) continue
           const cand = {
             x: pp.x + Math.cos(a) * r,
             y: pp.y + Math.sin(a) * r,
@@ -335,6 +363,73 @@ function placeHydrogens(
       placedH.add(hIdx)
     })
   }
+}
+
+/** True when a direction from `pp` points into the ring (toward centroid). */
+function isTowardCentroid(ang: number, pp: Pt, centroid: Pt): boolean {
+  const outward = outwardAngle(pp, centroid)
+  let d = Math.abs(normAngle(ang) - normAngle(outward))
+  if (d > Math.PI) d = Math.PI * 2 - d
+  return d > Math.PI / 2
+}
+
+/**
+ * Hydrogens on ring atoms stay outside the polygon.
+ * Ring CH₂ → both H in the exterior fan; ring CH → one H on the radial.
+ */
+function ringHydrogenAngles(
+  occupied: number[],
+  count: number,
+  pp: Pt,
+  centroid: Pt,
+): number[] {
+  if (count <= 0) return []
+  const outward = outwardAngle(pp, centroid)
+
+  // Typical ring methylene / methine: ignore cramped interior wedge.
+  if (occupied.length <= 2) {
+    if (count === 1) return [outward]
+    if (count === 2) return [outward - deg(50), outward + deg(50)]
+    if (count === 3) {
+      return [outward - deg(70), outward, outward + deg(70)]
+    }
+    const half = deg(Math.min(110, 40 + 18 * (count - 1)))
+    return Array.from(
+      { length: count },
+      (_, i) =>
+        count === 1
+          ? outward
+          : outward - half + (2 * half * i) / (count - 1),
+    )
+  }
+
+  // Substituted ring atom: fill outward gaps first, never interior if avoidable.
+  const gaps = angularGaps(occupied)
+  const outwardGaps = gaps.filter((g) => !isTowardCentroid(g.mid, pp, centroid))
+  const pool = outwardGaps.length ? outwardGaps : gaps
+  if (count === 1) return [pool[0].mid]
+
+  const alloc = pool.map(() => 0)
+  for (let left = count; left > 0; left--) {
+    let best = 0
+    for (let i = 1; i < pool.length; i++) {
+      const score = (idx: number) =>
+        pool[idx].span / (alloc[idx] + 1) +
+        (alloc[idx] === 0 ? pool[idx].span * 0.01 : 0)
+      if (score(i) > score(best)) best = i
+    }
+    alloc[best]++
+  }
+  const slots: number[] = []
+  for (let gi = 0; gi < pool.length; gi++) {
+    const n = alloc[gi]
+    if (!n) continue
+    const g = pool[gi]
+    for (let k = 0; k < n; k++) {
+      slots.push(g.start + (g.span * (k + 1)) / (n + 1))
+    }
+  }
+  return slots
 }
 
 /** Open wedges between already-placed (heavy) neighbor directions. */
@@ -593,7 +688,7 @@ export function renderLewisSvg(
     pos.set(atoms[1].index, { x: CX + half, y: CY })
   } else if (heavyRings.length > 0) {
     layoutCyclic(atoms, bonds, heavyRings, pos)
-    placeHydrogens(atoms, bonds, pos)
+    placeHydrogens(atoms, bonds, pos, ringAtomSet(heavyRings))
     ;({ svgW, svgH } = fitPositions(pos))
   } else {
     const heavySet = new Set(heavyAtoms.map((a) => a.index))

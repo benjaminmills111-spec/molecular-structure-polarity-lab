@@ -26,7 +26,11 @@ import {
   formatFormalCharge,
 } from '../model/formalCharge'
 import { type PolarityResult } from '../model/polarity'
-import type { LabState, Representation } from '../model/types'
+import {
+  cloudOpacityForState,
+  type LabState,
+  type Representation,
+} from '../model/types'
 import type { Vec3 } from '../data/molecules'
 
 export interface SceneMolecule {
@@ -126,10 +130,40 @@ export class MoleculeScene {
   onInducedLiveClouds:
     | ((side: 'A' | 'B', rotations: { axis: Vec3; angle: number }[]) => void)
     | null = null
+  /**
+   * Fired on pointer-up after a builder View spin. Same rotation encoding as IMF.
+   */
+  onBuilderViewRotate:
+    | ((rotations: { axis: Vec3; angle: number }[]) => void)
+    | null = null
   /** When true, empty clicks place / tools run; orbit still works on drag. */
   builderActive = false
+  /**
+   * Builder View tool: drag molecule to spin (IMF-style), empty space to pan.
+   * Molecule is drawn in a group; atom coordinates are not edited.
+   */
+  builderViewActive = false
+  /** Previous-frame View flag — used to preserve zoom when leaving View. */
+  private wasBuilderViewActive = false
+  /**
+   * Atom count from the last builder update. Auto-zoom only when this grows
+   * (new atoms), not when selecting / re-centering.
+   */
+  private lastBuilderAtomCount = 0
   /** When true, dragging Molecule A or B rotates that molecule directly in 3D. */
   inducedActive = false
+
+  /** Default OrbitControls mouse mapping (restored when leaving View). */
+  private readonly defaultMouseButtons = {
+    LEFT: THREE.MOUSE.ROTATE as THREE.MOUSE,
+    MIDDLE: THREE.MOUSE.DOLLY as THREE.MOUSE,
+    RIGHT: THREE.MOUSE.PAN as THREE.MOUSE,
+  }
+  /**
+   * Live View pan radius (scene units from origin). Grows with molecule size
+   * so larger builds can be panned farther without getting lost.
+   */
+  private viewPanMaxRadius = 8
 
   constructor(container: HTMLElement) {
     this.softParticleTexture = createSoftParticleTexture()
@@ -166,6 +200,7 @@ export class MoleculeScene {
     this.controls.minDistance = 2.5
     this.controls.maxDistance = 60
     this.controls.target.set(0, 0, 0)
+    this.controls.mouseButtons = { ...this.defaultMouseButtons }
 
     // Soft, even lighting — matte form without specular hotspots
     const hemi = new THREE.HemisphereLight(0xdceff0, 0x1a2c34, 1.05)
@@ -252,9 +287,37 @@ export class MoleculeScene {
     if (this.disposed) return
     this.animId = requestAnimationFrame(this.loop)
     this.controls.update()
+    this.clampBuilderViewPan()
     this.updateScaleBar()
     this.renderer.render(this.scene, this.camera)
     this.labelRenderer.render(this.scene, this.camera)
+  }
+
+  /**
+   * Keep View pan near the molecule: clamp the orbit target to a sphere around
+   * the origin and shift the camera by the same delta so framing stays stable.
+   */
+  private clampBuilderViewPan() {
+    if (!this.builderViewActive) return
+    const target = this.controls.target
+    const len = target.length()
+    if (len <= this.viewPanMaxRadius || len < 1e-8) return
+    const next = target.clone().setLength(this.viewPanMaxRadius)
+    const delta = next.clone().sub(target)
+    target.copy(next)
+    this.camera.position.add(delta)
+  }
+
+  /**
+   * After `setActiveCenter` translates atoms by −localBefore, shift camera and
+   * orbit target by the same world delta so the molecule does not appear to jump.
+   */
+  compensateBuilderCenterShift(localBefore: Vec3, rotationRad: Vec3) {
+    const w = rotateLocal(localBefore, rotationRad)
+    const delta = new THREE.Vector3(-w[0] * SCALE, -w[1] * SCALE, -w[2] * SCALE)
+    this.camera.position.add(delta)
+    this.controls.target.add(delta)
+    this.controls.update()
   }
 
   private onResize = () => {
@@ -331,6 +394,7 @@ export class MoleculeScene {
     this.draggingInduced = null
     if (
       this.builderActive &&
+      !this.builderViewActive &&
       this.pointerDownHit &&
       this.pointerDownHit.side === 'A' &&
       this.onAtomDrag
@@ -339,6 +403,15 @@ export class MoleculeScene {
       this.draggingAtom = this.pointerDownHit.index
       this.controls.enabled = false
       this.renderer.domElement.setPointerCapture(event.pointerId)
+    } else if (this.builderViewActive && this.onBuilderViewRotate) {
+      // View tool: drag on molecule spins it; empty space pans via OrbitControls.
+      if (this.hitBuilderViewMolecule(event)) {
+        this.draggingInduced = 'A'
+        this.lastDragClient = { x: event.clientX, y: event.clientY }
+        this.controls.enabled = false
+        this.renderer.domElement.setPointerCapture(event.pointerId)
+        this.renderer.domElement.style.cursor = 'grabbing'
+      }
     } else if (this.inducedActive && this.onInducedRotate) {
       const side = this.hitInducedMolecule(event)
       if (side) {
@@ -354,6 +427,12 @@ export class MoleculeScene {
         this.scheduleInducedLiveClouds()
       }
     }
+  }
+
+  /** Atom or bond under the pointer in builder View (whole-molecule grab). */
+  private hitBuilderViewMolecule(event: PointerEvent): boolean {
+    if (this.hitAtom(event)?.side === 'A') return true
+    return this.hitBond(event) !== null
   }
 
   /** Which induced molecule (A or B) is under the pointer, using its grab volume. */
@@ -522,14 +601,20 @@ export class MoleculeScene {
       this.onAtomDrag(this.draggingAtom, pos)
       return
     }
-    if (this.inducedActive) {
-      this.renderer.domElement.style.cursor = this.hitInducedMolecule(event) ? 'grab' : ''
-    } else if (this.builderActive) {
-      this.renderer.domElement.style.cursor =
-        this.hitAtom(event) || this.hitBond(event) !== null ? 'pointer' : ''
-    } else if (this.renderer.domElement.style.cursor) {
-      this.renderer.domElement.style.cursor = ''
+    this.renderer.domElement.style.cursor = this.grabCursorForEvent(event)
+  }
+
+  private grabCursorForEvent(event: PointerEvent): string {
+    if (this.builderViewActive) {
+      return this.hitBuilderViewMolecule(event) ? 'grab' : ''
     }
+    if (this.inducedActive) {
+      return this.hitInducedMolecule(event) ? 'grab' : ''
+    }
+    if (this.builderActive) {
+      return this.hitAtom(event) || this.hitBond(event) !== null ? 'pointer' : ''
+    }
+    return ''
   }
 
   private quatToRotations(
@@ -558,9 +643,17 @@ export class MoleculeScene {
     this.onInducedRotate(side, this.quatToRotations(group.quaternion))
   }
 
+  /** Bake builder View spin into visual orientation (atom coords unchanged). */
+  private commitBuilderViewDrag() {
+    const group = this.molGroups.A
+    if (!group || !this.onBuilderViewRotate) return
+    this.onBuilderViewRotate(this.quatToRotations(group.quaternion))
+  }
+
   private onPointerUp = (event: PointerEvent) => {
     const wasDraggingAtom = this.draggingAtom !== null
     const wasDraggingInduced = this.draggingInduced
+    const wasBuilderViewSpin = !!wasDraggingInduced && this.builderViewActive
     this.cancelInducedLiveTimer()
     this.cancelCloudFade()
     if (wasDraggingAtom || wasDraggingInduced) {
@@ -572,13 +665,16 @@ export class MoleculeScene {
       }
       this.draggingAtom = null
       this.draggingInduced = null
-      this.renderer.domElement.style.cursor =
-        this.inducedActive && this.hitInducedMolecule(event) ? 'grab' : ''
+      this.renderer.domElement.style.cursor = this.grabCursorForEvent(event)
     }
 
     if (wasDraggingInduced) {
-      // Final bake with full-opacity clouds (draggingInduced already cleared).
-      this.commitInducedDrag(wasDraggingInduced)
+      if (wasBuilderViewSpin) {
+        this.commitBuilderViewDrag()
+      } else {
+        // Final bake with full-opacity clouds (draggingInduced already cleared).
+        this.commitInducedDrag(wasDraggingInduced)
+      }
     }
 
     const dx = event.clientX - this.pointerDownClient.x
@@ -812,20 +908,87 @@ export class MoleculeScene {
       this.addHydrogenBondOverlays(interaction)
     }
 
-    if (this.builderActive) {
+    const leavingView = this.wasBuilderViewActive && !this.builderViewActive
+
+    if (this.builderViewActive) {
+      // View: empty-space drag pans; molecule drag spins the group (orbit off).
+      // Zoom min/max match other modes — only pan is capped (by molecule size).
+      this.controls.enablePan = true
+      this.controls.enableRotate = false
+      this.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.PAN,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      }
+    } else if (this.builderActive) {
       this.controls.enablePan = false
-      if (this.controls.target.lengthSq() > 1e-6) {
+      this.controls.enableRotate = true
+      this.controls.mouseButtons = { ...this.defaultMouseButtons }
+      if (leavingView) {
+        // Snap look-at back to the origin but keep the same orbit distance (zoom).
+        this.snapTargetToOriginPreserveZoom()
+      } else if (this.controls.target.lengthSq() > 1e-6) {
         this.controls.target.set(0, 0, 0)
         this.controls.update()
       }
     } else {
       this.controls.enablePan = true
+      this.controls.enableRotate = true
+      this.controls.mouseButtons = { ...this.defaultMouseButtons }
     }
 
-    this.frameScene(
-      molecules,
-      state.mode === 'builder' ? 'ballStick' : state.representation,
-    )
+    const representation =
+      state.mode === 'builder' ? 'ballStick' : state.representation
+    this.viewPanMaxRadius = this.panRadiusForMolecules(molecules, representation)
+    const atomCount = molecules.reduce((n, m) => n + m.resolved.atoms.length, 0)
+    if (leavingView) {
+      // Keep the zoom preserved when leaving View.
+    } else if (this.builderActive) {
+      // Pull camera back only when atoms were added — not on select / re-center.
+      if (atomCount > this.lastBuilderAtomCount) {
+        this.frameScene(molecules, representation)
+      }
+    } else {
+      this.frameScene(molecules, representation)
+    }
+    this.lastBuilderAtomCount = this.builderActive ? atomCount : 0
+    this.wasBuilderViewActive = this.builderViewActive
+  }
+
+  /** Move orbit target to origin while keeping camera–target distance. */
+  private snapTargetToOriginPreserveZoom() {
+    const zoomDist = this.camera.position.distanceTo(this.controls.target)
+    const dir = this.camera.position.clone().sub(this.controls.target)
+    if (dir.lengthSq() < 1e-10) {
+      dir.set(0.2, 0.32, 0.95)
+    }
+    dir.normalize()
+    this.controls.target.set(0, 0, 0)
+    this.camera.position
+      .copy(this.controls.target)
+      .addScaledVector(dir, Math.max(this.controls.minDistance, zoomDist))
+    this.controls.update()
+  }
+
+  /** Pan leash grows with structure size (scene units from origin). */
+  private panRadiusForMolecules(
+    molecules: SceneMolecule[],
+    representation: Representation,
+  ): number {
+    let maxR = 1.2
+    for (const mol of molecules) {
+      for (const atom of mol.resolved.atoms) {
+        const info = ELEMENTS[atom.element]
+        const r =
+          representation === 'spaceFill'
+            ? (info?.vanDerWaals ?? 1.4) * 0.55
+            : info?.radius ?? 0.5
+        const w = toWorld(atom.position, mol.placement)
+        maxR = Math.max(maxR, Math.hypot(...w) + r)
+      }
+    }
+    // Base room for small molecules; scale up so large builds stay reachable.
+    return Math.max(6, maxR * SCALE * 1.55 + 3)
   }
 
   private worldVec(local: Vec3, placement: WorldPlacement): THREE.Vector3 {
@@ -856,7 +1019,7 @@ export class MoleculeScene {
     const chargeColors = atomChargeColors(resolved, charges)
     const clouds = cloudRadii(resolved, charges)
 
-    const useGroup = this.inducedActive && !!side
+    const useGroup = (this.inducedActive || this.builderViewActive) && !!side
     const group = useGroup ? new THREE.Group() : null
     if (group && side) {
       group.position.set(
@@ -1039,16 +1202,22 @@ export class MoleculeScene {
       }
     }
 
-    if (state.cloudOpacity > 0.01) {
+    const cloudOpacity = cloudOpacityForState(state)
+    if (cloudOpacity > 0.01) {
       this.addElectronCloud(
         resolved,
         clouds,
-        state.cloudOpacity,
+        cloudOpacity,
         drawPlacement,
         charges,
         cloudShift,
         false,
       )
+    }
+
+    if (overlays.bondDipoles) {
+      this.attachTarget = parent
+      this.addBondDipoleOverlays(mol, posOf, representation)
     }
 
     if (overlays.netDipole && polarity.netMagnitude > 0.2) {
@@ -1069,6 +1238,141 @@ export class MoleculeScene {
     }
 
     this.attachTarget = this.root
+  }
+
+  /**
+   * Bond dipoles float just outside each polar bond (δ+ → δ−). Along-bond
+   * placement stays between the atom surfaces so tips don't enter spheres.
+   */
+  private addBondDipoleOverlays(
+    mol: SceneMolecule,
+    posOf: (local: Vec3) => THREE.Vector3,
+    representation: Representation,
+  ) {
+    const space = representation === 'spaceFill'
+    const clear = space ? 0.1 : 0.08
+    let cx = 0
+    let cy = 0
+    let cz = 0
+    for (const atom of mol.resolved.atoms) {
+      const p = posOf(atom.position)
+      cx += p.x
+      cy += p.y
+      cz += p.z
+    }
+    const n = Math.max(1, mol.resolved.atoms.length)
+    const centroid = new THREE.Vector3(cx / n, cy / n, cz / n)
+
+    for (const bd of mol.polarity.bondDipoles) {
+      if (bd.magnitude < 0.08) continue
+      const posAtom = mol.resolved.atoms[bd.positiveAtom]
+      const negAtom = mol.resolved.atoms[bd.negativeAtom]
+      const pos = posOf(posAtom.position)
+      const neg = posOf(negAtom.position)
+      const mid = pos.clone().lerp(neg, 0.5)
+      const bond = neg.clone().sub(pos)
+      const bondLen = bond.length()
+      if (bondLen < 1e-4) continue
+      const dir = bond.normalize()
+
+      // Lift off the stick, preferring the side away from the molecule center.
+      const away = mid.clone().sub(centroid)
+      let liftDir = away.clone().addScaledVector(dir, -away.dot(dir))
+      if (liftDir.lengthSq() < 1e-8) {
+        liftDir = new THREE.Vector3(0, 1, 0).cross(dir)
+        if (liftDir.lengthSq() < 1e-8) liftDir = new THREE.Vector3(1, 0, 0).cross(dir)
+      }
+      liftDir.normalize()
+      const lift = space ? 0.48 : 0.3
+
+      const rPos = this.atomDisplayRadius(posAtom.element, representation)
+      const rNeg = this.atomDisplayRadius(negAtom.element, representation)
+      // Along-bond span between atom surfaces (lateral = along the bond).
+      const startDist = rPos + clear
+      const endDist = bondLen - (rNeg + clear)
+      const span = endDist - startDist
+      if (span < 0.35) continue
+
+      const desired = Math.min(
+        span,
+        Math.max(0.45, 0.5 + bd.magnitude * SCALE * 0.35),
+      )
+      const pad = (span - desired) * 0.5
+      const axisCenter = pos
+        .clone()
+        .addScaledVector(dir, startDist + pad + desired * 0.5)
+      const center = axisCenter.addScaledVector(liftDir, lift)
+      this.addBondDipoleArrow(center, dir, desired, space)
+    }
+  }
+
+  private atomDisplayRadius(element: string, representation: Representation): number {
+    const info = ELEMENTS[element]
+    return (
+      (representation === 'spaceFill'
+        ? (info?.vanDerWaals ?? 1.4) * 0.55
+        : Math.max(0.18, (info?.radius ?? 0.5) * 0.55)) * SCALE
+    )
+  }
+
+  /** Teaching-style bond dipole: ⊕ shaft → cone, blue to contrast net dipole. */
+  private addBondDipoleArrow(
+    center: THREE.Vector3,
+    dir: THREE.Vector3,
+    length: number,
+    spaceFill: boolean,
+  ) {
+    const color = 0x5b6cff
+    const headLen = spaceFill ? 0.28 : 0.26
+    const shaftLen = Math.max(0.28, length - headLen)
+    const shaftR = spaceFill ? 0.048 : 0.04
+    const headR = spaceFill ? 0.13 : 0.115
+    const crossHalf = spaceFill ? 0.13 : 0.115
+    const crossR = shaftR * 0.95
+    const origin = center.clone().addScaledVector(dir, -length * 0.5)
+
+    const mat = new THREE.MeshStandardMaterial({
+      color,
+      emissive: color,
+      emissiveIntensity: 0.45,
+      metalness: 0.08,
+      roughness: 0.4,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    })
+
+    const shaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(shaftR, shaftR, shaftLen, 16),
+      mat,
+    )
+    shaft.position.copy(origin).addScaledVector(dir, shaftLen * 0.5)
+    shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
+    shaft.renderOrder = 16
+    this.attachTarget.add(shaft)
+
+    const head = new THREE.Mesh(new THREE.ConeGeometry(headR, headLen, 18), mat)
+    head.position.copy(origin).addScaledVector(dir, shaftLen + headLen * 0.5)
+    head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir)
+    head.renderOrder = 16
+    this.attachTarget.add(head)
+
+    // ⊕ cross at the δ+ end (two bars in the plane ⟂ to the bond)
+    let perp = new THREE.Vector3(0, 1, 0).cross(dir)
+    if (perp.lengthSq() < 1e-8) perp = new THREE.Vector3(1, 0, 0).cross(dir)
+    perp.normalize()
+    const perp2 = new THREE.Vector3().crossVectors(dir, perp).normalize()
+    for (const axis of [perp, perp2]) {
+      const bar = new THREE.Mesh(
+        new THREE.CylinderGeometry(crossR, crossR, crossHalf * 2, 12),
+        mat,
+      )
+      bar.position.copy(origin)
+      bar.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis)
+      bar.renderOrder = 16
+      this.attachTarget.add(bar)
+    }
   }
 
   /** Dipole origin in molecule-local Å (matches atom / measure conventions). */
@@ -1382,6 +1686,9 @@ export class MoleculeScene {
   }
 
   private frameScene(molecules: SceneMolecule[], representation: Representation) {
+    // View mode owns framing (pan / center-shift compensation) — don't yank the camera.
+    if (this.builderViewActive) return
+
     let maxR = 1
     for (const mol of molecules) {
       for (const atom of mol.resolved.atoms) {

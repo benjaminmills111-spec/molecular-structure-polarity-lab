@@ -14,6 +14,7 @@ export interface OverlayState {
   bondAngles: boolean
   lonePairs: boolean
   enColors: boolean
+  bondDipoles: boolean
   netDipole: boolean
 }
 
@@ -30,8 +31,12 @@ export interface LabState {
   mode: LabMode
   representation: Representation
   overlays: OverlayState
-  /** Electron-cloud visibility: 0 = hidden, 1 = fully visible */
+  /** Electron-cloud visibility in Molecule Visualizer (0–1) */
   cloudOpacity: number
+  /** Electron-cloud visibility in IMF Visualizer (independent) */
+  inducedCloudOpacity: number
+  /** Electron-cloud visibility in Molecule Builder (independent) */
+  builderCloudOpacity: number
   /** Molecule A in IMF mode (independent of visualizer `moleculeId`) */
   inducedMoleculeAId: string
   /** Molecule B in IMF mode */
@@ -42,6 +47,11 @@ export interface LabState {
   orientationA: MoleculeOrientation
   /** Orientation of molecule B (degrees) */
   orientationB: MoleculeOrientation
+  /**
+   * Visual-only builder View orientation (degrees). Does not change atom
+   * coordinates; reset when clearing the builder or leaving builder mode.
+   */
+  builderViewOrient: MoleculeOrientation
   /** Per-atom electronegativity overrides (atom index → EN) */
   enOverrides: Record<number, number>
   /** Per-bond order overrides (bond index → 1|2|3) */
@@ -65,6 +75,7 @@ export const DEFAULT_OVERLAYS: OverlayState = {
   bondAngles: false,
   lonePairs: false,
   enColors: false,
+  bondDipoles: false,
   netDipole: false,
 }
 
@@ -97,6 +108,20 @@ export function topTabForMode(mode: LabMode): TopTab {
   return 'visualizer'
 }
 
+/** Active workspace's electron-cloud visibility. */
+export function cloudOpacityForState(state: LabState): number {
+  if (isBuilderMode(state.mode)) return state.builderCloudOpacity
+  if (isInducedMode(state.mode)) return state.inducedCloudOpacity
+  return state.cloudOpacity
+}
+
+/** Write cloud visibility into the store for the current workspace only. */
+export function withCloudOpacity(state: LabState, value: number): LabState {
+  if (isBuilderMode(state.mode)) return { ...state, builderCloudOpacity: value }
+  if (isInducedMode(state.mode)) return { ...state, inducedCloudOpacity: value }
+  return { ...state, cloudOpacity: value }
+}
+
 export function overlaysForMode(mode: LabMode): OverlayState {
   switch (mode) {
     case 'geometry':
@@ -113,6 +138,7 @@ export function overlaysForMode(mode: LabMode): OverlayState {
     case 'polarity':
       return {
         ...DEFAULT_OVERLAYS,
+        bondDipoles: true,
         netDipole: true,
         enColors: true,
       }

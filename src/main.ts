@@ -6,6 +6,7 @@ import type { Vec3 } from './data/molecules'
 import {
   addSubstituent,
   bondAtoms,
+  bondRejectReason,
   createEmptyBuilder,
   fillHydrogens,
   removeAtom,
@@ -34,10 +35,12 @@ import { computePolarity, partialCharges } from './model/polarity'
 import { composeOrientation } from './model/orientation'
 import {
   DEFAULT_ORIENTATION,
+  cloudOpacityForState,
   isBuilderMode,
   isInducedMode,
   isVisualizerMode,
   overlaysForMode,
+  withCloudOpacity,
   type LabMode,
   type LabState,
   type MoleculeOrientation,
@@ -76,17 +79,6 @@ function degToRad(orient: MoleculeOrientation): Vec3 {
   return [orient.x * d, orient.y * d, orient.z * d]
 }
 
-function cloudOpacityForMode(mode: LabMode, current: number): number {
-  // Geometry / Bonds focus on structure — hide the cloud
-  if (mode === 'geometry' || mode === 'bonds') return 0
-  if (mode === 'polarity') {
-    return current < 0.2 ? 0.55 : current
-  }
-  if (isInducedMode(mode)) return current < 0.35 ? 0.65 : current
-  if (isBuilderMode(mode)) return 0
-  return current
-}
-
 function createState(): LabState {
   const { moleculeId, mode, embed } = parseParams()
   return {
@@ -94,12 +86,15 @@ function createState(): LabState {
     mode,
     representation: 'ballStick',
     overlays: overlaysForMode(mode),
-    cloudOpacity: cloudOpacityForMode(mode, 0),
+    cloudOpacity: 0,
+    inducedCloudOpacity: 0.65,
+    builderCloudOpacity: 0,
     inducedMoleculeAId: moleculeId,
     moleculeBId: moleculeId === 'h2o' ? 'hf' : 'h2o',
     separation: 5.5,
     orientationA: { ...DEFAULT_ORIENTATION },
     orientationB: { ...DEFAULT_ORIENTATION },
+    builderViewOrient: { ...DEFAULT_ORIENTATION },
     enOverrides: {},
     bondOrderOverrides: {},
     selectedSide: null,
@@ -126,6 +121,30 @@ const app = document.querySelector<HTMLDivElement>('#app')!
 const { canvasHost } = mountShell(app)
 const scene = new MoleculeScene(canvasHost)
 
+let viewportToastTimer: ReturnType<typeof setTimeout> | null = null
+
+/** Brief toast over the 3D view (e.g. why a Bond-tool link was refused). */
+function showViewportToast(message: string) {
+  const el = app.querySelector('#viewport-toast') as HTMLElement | null
+  if (!el) return
+  el.textContent = message
+  el.hidden = false
+  el.classList.remove('is-leaving')
+  // Retrigger enter animation when the same message fires twice.
+  void el.offsetWidth
+  el.classList.add('is-visible')
+  if (viewportToastTimer) clearTimeout(viewportToastTimer)
+  viewportToastTimer = setTimeout(() => {
+    el.classList.add('is-leaving')
+    el.classList.remove('is-visible')
+    viewportToastTimer = setTimeout(() => {
+      el.hidden = true
+      el.classList.remove('is-leaving')
+      viewportToastTimer = null
+    }, 180)
+  }, 3200)
+}
+
 let state = createState()
 /** Remember last Geometry/Bonds/Polarity focus when leaving Molecule Visualizer. */
 let lastVisualizerMode: LabMode = isVisualizerMode(state.mode)
@@ -150,6 +169,19 @@ function commitBuilder(
     ...extras,
     builderPast: [...state.builderPast.slice(-49), cloneBuilder(state.builder)],
     builderFuture: [],
+    builder: next,
+  }
+  render()
+}
+
+/** Selection / re-center only — not an undoable edit. */
+function applyBuilder(
+  next: BuilderState,
+  extras: Partial<LabState> = {},
+) {
+  state = {
+    ...state,
+    ...extras,
     builder: next,
   }
   render()
@@ -202,7 +234,10 @@ function buildScenePack() {
     const zeroShift = resolvedA.atoms.map(() => [0, 0, 0] as Vec3)
     const mol: SceneMolecule = {
       resolved: resolvedA,
-      placement: { offset: [0, 0, 0], rotation: [0, 0, 0] },
+      placement: {
+        offset: [0, 0, 0],
+        rotation: degToRad(state.builderViewOrient),
+      },
       charges: partialCharges(resolvedA),
       cloudShift: zeroShift,
       polarity,
@@ -313,7 +348,9 @@ function buildInducedPack(
 
 function patchSliderReadouts() {
   const cloud = document.querySelector('#cloud-opacity-readout')
-  if (cloud) cloud.textContent = `${Math.round(state.cloudOpacity * 100)}%`
+  if (cloud) {
+    cloud.textContent = `${Math.round(cloudOpacityForState(state) * 100)}%`
+  }
   const sep = document.querySelector('#separation-readout')
   if (sep) sep.textContent = `${state.separation.toFixed(1)} Å`
 
@@ -326,12 +363,15 @@ function patchSliderReadouts() {
 function softRender() {
   const pack = buildScenePack()
   scene.builderActive = isBuilderMode(state.mode)
+  scene.builderViewActive =
+    isBuilderMode(state.mode) && state.builder.tool === 'view'
   scene.inducedActive = isInducedMode(state.mode)
   scene.update(state, pack.molecules, pack.interaction)
   patchSliderReadouts()
   const legend = document.querySelector('#legend') as HTMLElement | null
   if (legend) {
-    const show = state.overlays.enColors || state.cloudOpacity > 0.05
+    const show =
+      state.overlays.enColors || cloudOpacityForState(state) > 0.05
     legend.hidden = !show
     legend.style.display = show ? 'flex' : 'none'
   }
@@ -371,11 +411,13 @@ function patchInteractionInspector(
 
 function syncBuilderPointer() {
   const building = isBuilderMode(state.mode)
+  const viewTool = building && state.builder.tool === 'view'
   scene.builderActive = building
+  scene.builderViewActive = viewTool
   scene.inducedActive = isInducedMode(state.mode)
   scene.onEmptyClick = null
   scene.onAtomDrag = null
-  // IMF drag spins the molecule group live; orientation bakes on pointer-up.
+  // IMF / builder View: spin the molecule group live; orientation bakes on pointer-up.
   const applyInducedRotations = (
     o: MoleculeOrientation,
     rotations: { axis: Vec3; angle: number }[],
@@ -401,7 +443,7 @@ function syncBuilderPointer() {
         scene.refreshInducedDragFx(
           pack.molecules,
           pack.interaction,
-          state.cloudOpacity,
+          cloudOpacityForState(state),
           state.overlays.netDipole,
           state.representation,
         )
@@ -427,8 +469,22 @@ function syncBuilderPointer() {
         patchInteractionInspector(pack)
       }
     : null
+  scene.onBuilderViewRotate = viewTool
+    ? (rotations) => {
+        if (rotations.length) {
+          state = {
+            ...state,
+            builderViewOrient: applyInducedRotations(
+              state.builderViewOrient,
+              rotations,
+            ),
+          }
+        }
+        softRender()
+      }
+    : null
   scene.onBondClick =
-    building && state.builder.tool !== 'bond'
+    building && state.builder.tool !== 'bond' && state.builder.tool !== 'view'
       ? (bondIndex) => {
           const bond = state.builder.bonds[bondIndex]
           if (!bond) return
@@ -447,14 +503,17 @@ function syncBuilderPointer() {
 
 function setMode(mode: LabMode) {
   if (isVisualizerMode(mode)) lastVisualizerMode = mode
+  const leavingBuilder = isBuilderMode(state.mode) && !isBuilderMode(mode)
   state = {
     ...state,
     mode,
     overlays: overlaysForMode(mode),
-    cloudOpacity: cloudOpacityForMode(mode, state.cloudOpacity),
     selectedSide: null,
     selectedAtom: null,
     selectedBond: null,
+    ...(leavingBuilder
+      ? { builderViewOrient: { ...DEFAULT_ORIENTATION } }
+      : {}),
   }
   syncUrl(state)
   render()
@@ -551,7 +610,7 @@ const refreshUi = bindControls(app, {
     render()
   },
   onCloudOpacity(value: number) {
-    state = { ...state, cloudOpacity: value }
+    state = withCloudOpacity(state, value)
     softRender()
   },
   onOverlay(key: keyof OverlayState, value: boolean) {
@@ -575,8 +634,12 @@ const refreshUi = bindControls(app, {
         return
       }
     }
+    // Bond / View toggle off → back to Add (substituent).
     const nextTool =
-      tool === 'bond' && state.builder.tool === 'bond' ? 'substituent' : tool
+      (tool === 'bond' && state.builder.tool === 'bond') ||
+      (tool === 'view' && state.builder.tool === 'view')
+        ? 'substituent'
+        : tool
     state = {
       ...state,
       builder: { ...state.builder, tool: nextTool },
@@ -603,7 +666,7 @@ const refreshUi = bindControls(app, {
     render()
   },
   onBuilderSetActiveCenter(atomIndex) {
-    commitBuilder(setActiveCenter(state.builder, atomIndex), {
+    applyBuilder(setActiveCenter(state.builder, atomIndex), {
       selectedSide: 'A',
       selectedAtom: atomIndex,
       selectedBond: null,
@@ -711,6 +774,7 @@ const refreshUi = bindControls(app, {
         selectedSide: null,
         selectedAtom: null,
         selectedBond: null,
+        builderViewOrient: { ...DEFAULT_ORIENTATION },
       },
     )
   },
@@ -780,14 +844,13 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
         render()
         return
       }
-      const next = bondAtoms(
-        state.builder,
-        from,
-        index,
-        state.builder.bondOrder,
-      )
+      const order = state.builder.bondOrder
+      const next = bondAtoms(state.builder, from, index, order)
       if (next === state.builder) {
-        // Invalid target — keep Bond mode and remember the source.
+        // Invalid target — keep Bond mode, remember the source, explain why.
+        const reason =
+          bondRejectReason(state.builder, from, index, order) ??
+          'Can’t form that bond.'
         state = {
           ...state,
           selectedSide: 'A',
@@ -795,6 +858,7 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
           selectedBond: null,
         }
         render()
+        showViewportToast(reason)
         return
       }
       // Keep the ring endpoint selected; stay in Bond mode only if needed.
@@ -809,8 +873,35 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
       )
       return
     }
+    // View: re-center coords on the atom, then shift the camera so the view
+    // does not appear to jump.
+    if (state.builder.tool === 'view') {
+      if (index !== state.builder.centralAtom) {
+        const localBefore = [
+          ...state.builder.atoms[index].position,
+        ] as Vec3
+        applyBuilder(setActiveCenter(state.builder, index), {
+          selectedSide: 'A',
+          selectedAtom: index,
+          selectedBond: null,
+        })
+        scene.compensateBuilderCenterShift(
+          localBefore,
+          degToRad(state.builderViewOrient),
+        )
+      } else {
+        state = {
+          ...state,
+          selectedSide: 'A',
+          selectedAtom: index,
+          selectedBond: null,
+        }
+        render()
+      }
+      return
+    }
     if (index !== state.builder.centralAtom) {
-      commitBuilder(setActiveCenter(state.builder, index), {
+      applyBuilder(setActiveCenter(state.builder, index), {
         selectedSide: 'A',
         selectedAtom: index,
         selectedBond: null,
@@ -889,7 +980,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if (!isBuilderMode(state.mode) || isTypingTarget(e.target)) return
 
   if (e.key === 'Escape') {
-    if (state.builder.tool === 'bond') {
+    if (state.builder.tool === 'bond' || state.builder.tool === 'view') {
       e.preventDefault()
       state = {
         ...state,

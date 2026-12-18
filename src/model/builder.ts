@@ -15,7 +15,7 @@ import {
   ringAtomSet,
 } from './rings'
 
-export type BuilderTool = 'substituent' | 'bond' | 'move' | 'delete'
+export type BuilderTool = 'substituent' | 'bond' | 'view' | 'move' | 'delete'
 export type BuilderPaletteTarget = 'central' | 'substituent'
 
 export const MAX_STERIC_NUMBER = 6
@@ -380,6 +380,66 @@ export function canBondAtoms(
   order: 1 | 2 | 3 = builder.bondOrder,
 ): boolean {
   return prepareBondEndpoints(builder, a, b, order) !== null
+}
+
+const BOND_ORDER_WORD: Record<1 | 2 | 3, string> = {
+  1: 'single',
+  2: 'double',
+  3: 'triple',
+}
+
+/**
+ * Student-facing reason a Bond-tool link is refused, or `null` if the bond is allowed.
+ * Mirrors `prepareBondEndpoints` / `canBondAtomsRaw` checks.
+ */
+export function bondRejectReason(
+  builder: BuilderState,
+  a: number,
+  b: number,
+  order: 1 | 2 | 3 = builder.bondOrder,
+): string | null {
+  if (prepareBondEndpoints(builder, a, b, order)) return null
+
+  const orderWord = BOND_ORDER_WORD[order]
+  if (a === b) return 'Choose a different atom to complete the bond.'
+  if (a < 0 || b < 0 || a >= builder.atoms.length || b >= builder.atoms.length) {
+    return 'That atom is not available.'
+  }
+  const elA = builder.atoms[a]?.element
+  const elB = builder.atoms[b]?.element
+  if (!elA || !elB) return 'That atom is not available.'
+
+  if (
+    builder.bonds.some(
+      (bond) =>
+        (bond.a === a && bond.b === b) || (bond.a === b && bond.b === a),
+    )
+  ) {
+    return `${elA} and ${elB} are already bonded.`
+  }
+
+  if (order > maxElectronPairs(elA)) {
+    return `${elA} can’t form a ${orderWord} bond.`
+  }
+  if (order > maxElectronPairs(elB)) {
+    return `${elB} can’t form a ${orderWord} bond.`
+  }
+
+  const blocked = (index: number, el: string): string | null => {
+    if (atomBondCount(builder, index) >= MAX_STERIC_NUMBER) {
+      return `${el} already has the maximum number of attachments.`
+    }
+    if (atomBondOrderSum(builder, index) + order > maxElectronPairs(el)) {
+      return `${el} has no open valence for a ${orderWord} bond.`
+    }
+    return null
+  }
+
+  return (
+    blocked(a, elA) ??
+    blocked(b, elB) ??
+    `Can’t form a ${orderWord} bond between ${elA} and ${elB}.`
+  )
 }
 
 /** Shortest path from `start` to `end` that does not use the direct edge start–end. */
