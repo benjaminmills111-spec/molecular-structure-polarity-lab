@@ -49,7 +49,13 @@ import {
   type TopTab,
 } from './model/types'
 import { MoleculeScene, type SceneMolecule } from './scene/MoleculeScene'
-import { bindControls, mountShell, orientReadoutHtml } from './ui/controls'
+import {
+  bindControls,
+  imfTypeExplanation,
+  mountShell,
+  orientReadoutHtml,
+  syncViewportLegend,
+} from './ui/controls'
 
 const ALL_MODES: LabMode[] = [
   'geometry',
@@ -104,6 +110,8 @@ function createState(): LabState {
     builderPast: [],
     builderFuture: [],
     customMolecule: null,
+    customMoleculeA: null,
+    customMoleculeB: null,
     embed,
   }
 }
@@ -151,7 +159,9 @@ let lastVisualizerMode: LabMode = isVisualizerMode(state.mode)
   ? state.mode
   : 'geometry'
 
-function molecule(id: string) {
+function molecule(id: string, side?: 'A' | 'B') {
+  if (side === 'A') return getMolecule(id, state.customMoleculeA)
+  if (side === 'B') return getMolecule(id, state.customMoleculeB)
   return getMolecule(id, state.customMolecule)
 }
 
@@ -190,11 +200,12 @@ function applyBuilder(
 function undoBuilder() {
   const prev = state.builderPast[state.builderPast.length - 1]
   if (!prev) return
+  const paletteElement = state.builder.paletteElement
   state = {
     ...state,
     builderPast: state.builderPast.slice(0, -1),
     builderFuture: [cloneBuilder(state.builder), ...state.builderFuture],
-    builder: cloneBuilder(prev),
+    builder: { ...cloneBuilder(prev), paletteElement },
     selectedSide: null,
     selectedAtom: null,
     selectedBond: null,
@@ -205,11 +216,12 @@ function undoBuilder() {
 function redoBuilder() {
   const next = state.builderFuture[0]
   if (!next) return
+  const paletteElement = state.builder.paletteElement
   state = {
     ...state,
     builderPast: [...state.builderPast, cloneBuilder(state.builder)],
     builderFuture: state.builderFuture.slice(1),
-    builder: cloneBuilder(next),
+    builder: { ...cloneBuilder(next), paletteElement },
     selectedSide: null,
     selectedAtom: null,
     selectedBond: null,
@@ -258,6 +270,7 @@ function buildScenePack() {
   const induced = isInducedMode(state.mode)
   const defA = molecule(
     induced ? state.inducedMoleculeAId : state.moleculeId,
+    induced ? 'A' : undefined,
   )
   const resolvedA = resolveMolecule(defA, state, getEn)
 
@@ -292,8 +305,8 @@ function buildInducedPack(
   orientationA: MoleculeOrientation,
   orientationB: MoleculeOrientation,
 ) {
-  const defA = molecule(state.inducedMoleculeAId)
-  const defB = molecule(state.moleculeBId)
+  const defA = molecule(state.inducedMoleculeAId, 'A')
+  const defB = molecule(state.moleculeBId, 'B')
   const resolvedA = resolveMolecule(defA, state, getEn)
   const resolvedB = resolveMolecule(defB, state, getEn)
   void moleculeExtent(resolvedA)
@@ -347,12 +360,28 @@ function buildInducedPack(
 }
 
 function patchSliderReadouts() {
+  const cloudVal = cloudOpacityForState(state)
   const cloud = document.querySelector('#cloud-opacity-readout')
   if (cloud) {
-    cloud.textContent = `${Math.round(cloudOpacityForState(state) * 100)}%`
+    cloud.textContent = `${Math.round(cloudVal * 100)}%`
+  }
+  const cloudField = document.querySelector(
+    '.cloud-slider-field',
+  ) as HTMLElement | null
+  if (cloudField) {
+    cloudField.style.setProperty('--cloud', cloudVal.toFixed(4))
   }
   const sep = document.querySelector('#separation-readout')
   if (sep) sep.textContent = `${state.separation.toFixed(1)} Å`
+  const sepField = document.querySelector(
+    '.separation-slider-field',
+  ) as HTMLElement | null
+  if (sepField) {
+    sepField.style.setProperty(
+      '--sep',
+      ((state.separation - 2.5) / 7.5).toFixed(4),
+    )
+  }
 
   const aReadout = document.querySelector('#orient-a-readout')
   if (aReadout) aReadout.innerHTML = orientReadoutHtml(state.orientationA)
@@ -369,12 +398,7 @@ function softRender() {
   scene.update(state, pack.molecules, pack.interaction)
   patchSliderReadouts()
   const legend = document.querySelector('#legend') as HTMLElement | null
-  if (legend) {
-    const show =
-      state.overlays.enColors || cloudOpacityForState(state) > 0.05
-    legend.hidden = !show
-    legend.style.display = show ? 'flex' : 'none'
-  }
+  if (legend) syncViewportLegend(legend, state)
   return pack
 }
 
@@ -394,16 +418,24 @@ function patchInteractionInspector(
   }
   setText('inspect-type', ix.interactionType)
   setText('inspect-summary', ix.summary)
-  const hbondBox = document.querySelector<HTMLElement>('#inspect-hbond')
-  if (hbondBox) {
-    const hasHb = ix.hydrogenBonds.length > 0
-    hbondBox.hidden = !hasHb
-    if (hasHb) {
-      setText(
-        'inspect-hbond-dist',
-        ix.hydrogenBonds.map((hb) => `${hb.distance.toFixed(1)} Å`).join(', '),
-      )
+  const imfBox = document.querySelector<HTMLElement>('#inspect-imf-type')
+  if (imfBox) {
+    const explain = imfTypeExplanation(ix.interactionType)
+    const isHbond = ix.interactionType === 'Hydrogen bonding'
+    const distLabel = ix.hydrogenBonds.length
+      ? ix.hydrogenBonds.map((hb) => `${hb.distance.toFixed(1)} Å`).join(', ')
+      : ''
+    imfBox.dataset.imfType = ix.interactionType
+    imfBox.classList.toggle('imf-callout-hbond', isHbond)
+    const titleEl = document.querySelector('#inspect-imf-title')
+    if (titleEl) {
+      if (isHbond && distLabel) {
+        titleEl.innerHTML = `Hydrogen bonding (<span id="inspect-hbond-dist">${distLabel}</span>)`
+      } else {
+        titleEl.textContent = explain.title
+      }
     }
+    setText('inspect-imf-body', explain.body)
   }
   const tip = document.querySelector('.inspector .notes')
   if (tip) tip.textContent = ix.tip
@@ -806,19 +838,21 @@ const refreshUi = bindControls(app, {
     }
     setMode(isVisualizerMode(lastVisualizerMode) ? lastVisualizerMode : 'geometry')
   },
-  onBuilderLoadInduced() {
+  onBuilderLoadInduced(side) {
     if (!state.builder.atoms.length) return
     const custom = builderToStudyDef(state.builder)
-    const other =
-      state.moleculeBId === 'custom' ||
-      state.moleculeBId === state.inducedMoleculeAId
-        ? 'h2o'
-        : state.moleculeBId
-    state = {
-      ...state,
-      customMolecule: custom,
-      inducedMoleculeAId: 'custom',
-      moleculeBId: other === 'custom' ? 'hf' : other,
+    if (side === 'A') {
+      state = {
+        ...state,
+        customMoleculeA: custom,
+        inducedMoleculeAId: 'custom',
+      }
+    } else {
+      state = {
+        ...state,
+        customMoleculeB: custom,
+        moleculeBId: 'custom',
+      }
     }
     setMode('induced')
   },
@@ -924,6 +958,7 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
       : isInducedMode(state.mode)
         ? state.inducedMoleculeAId
         : state.moleculeId,
+    side === 'B' ? 'B' : isInducedMode(state.mode) ? 'A' : undefined,
   )
   const bond = def.bonds.findIndex((b) => b.a === index || b.b === index)
   state = {

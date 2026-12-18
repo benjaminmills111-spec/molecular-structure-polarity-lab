@@ -65,8 +65,12 @@ export interface LabState {
   /** Undo / redo stacks for builder edits */
   builderPast: BuilderState[]
   builderFuture: BuilderState[]
-  /** Custom structure loaded from the builder into other modes */
+  /** Custom structure loaded from the builder into the Molecule Visualizer */
   customMolecule: MoleculeDef | null
+  /** Custom structure for IMF Molecule A */
+  customMoleculeA: MoleculeDef | null
+  /** Custom structure for IMF Molecule B */
+  customMoleculeB: MoleculeDef | null
   embed: boolean
 }
 

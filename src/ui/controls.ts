@@ -79,7 +79,7 @@ export interface ControlHandlers {
   onBuilderUndo: () => void
   onBuilderRedo: () => void
   onBuilderLoadVisualizer: () => void
-  onBuilderLoadInduced: () => void
+  onBuilderLoadInduced: (side: 'A' | 'B') => void
 }
 
 const MODE_LABELS: Record<LabMode, string> = {
@@ -88,6 +88,65 @@ const MODE_LABELS: Record<LabMode, string> = {
   polarity: 'Polarity',
   induced: 'Intermolecular Force Visualizer',
   builder: 'Molecule Builder',
+}
+
+/** Plain-language IMF type blurbs (one shown at a time in the Inspector). */
+const IMF_TYPE_EXPLAIN: Record<string, { title: string; body: string }> = {
+  'Hydrogen bonding': {
+    title: 'Hydrogen bonding',
+    body: 'An H on N, O, or F strongly attracts a lone pair on a nearby N, O, or F, making it stronger than regular dipole attractions.',
+  },
+  'Dipole–dipole': {
+    title: 'Dipole–dipole',
+    body: 'Both molecules are polar, so the δ+ end of one pulls on the δ− end of the other. Stronger when the dipoles line up and the molecules are closer.',
+  },
+  'Induced dipole': {
+    title: 'Induced dipole',
+    body: 'A polar molecule’s charge cloud can temporarily push electrons in a nearby nonpolar molecule, creating a short-lived dipole that the two then attract.',
+  },
+  'Temporary attraction': {
+    title: 'Temporary attraction',
+    body: 'Even nonpolar molecules have fleeting uneven electron clouds. Those temporary dipoles can attract each other (London dispersion)—usually the weakest IMF here.',
+  },
+}
+
+export function imfTypeExplanation(type: string): { title: string; body: string } {
+  return (
+    IMF_TYPE_EXPLAIN[type] ?? {
+      title: type,
+      body: 'Intermolecular forces between these molecules depend on polarity, shape, and how close they are.',
+    }
+  )
+}
+
+/** Viewport corner legend for EN coloring and/or electron cloud. */
+export function syncViewportLegend(legend: HTMLElement, state: LabState) {
+  const en = state.overlays.enColors
+  const cloud = cloudOpacityForState(state) > 0.05
+  const show = en || cloud
+  legend.hidden = !show
+  legend.toggleAttribute('hidden', !show)
+  legend.style.display = show ? 'flex' : 'none'
+  if (!show) {
+    legend.innerHTML = ''
+    return
+  }
+  if (en && cloud) {
+    legend.innerHTML = `
+      <span class="legend-swatch poor" title="Electron-poor"></span> δ+
+      <span class="legend-sep">·</span>
+      <span class="legend-swatch rich"></span> Electron cloud (δ−)`
+    return
+  }
+  if (en) {
+    legend.innerHTML = `
+      <span class="legend-swatch poor" title="Electron-poor"></span> δ+
+      <span class="legend-swatch rich" title="Electron-rich"></span> δ−
+      <span class="legend-muted">EN coloring</span>`
+    return
+  }
+  legend.innerHTML = `
+    <span class="legend-swatch rich"></span> Electron cloud (δ−)`
 }
 
 const TOP_TAB_ORDER: TopTab[] = ['visualizer', 'induced', 'builder']
@@ -142,7 +201,7 @@ const TOOL_META: { id: BuilderTool; label: string; hint: string }[] = [
   {
     id: 'view',
     label: 'View',
-    hint: 'Drag the molecule to rotate · Drag empty space to pan · Click an atom to select · Esc or click View again to exit',
+    hint: 'Drag the molecule to rotate (Shift-drag to roll) · Drag empty space to pan · Click an atom to select · Esc or click View again to exit',
   },
   {
     id: 'delete',
@@ -179,6 +238,14 @@ function moleculeLabel(
   if (id === 'custom' && custom) return `${custom.formula} — ${custom.name}`
   const m = MOLECULES.find((x) => x.id === id)
   return m ? `${m.formula} — ${m.name}` : id
+}
+
+function moleculeFormula(
+  id: string,
+  custom?: { formula: string; name: string } | null,
+): string {
+  if (id === 'custom' && custom) return custom.formula
+  return MOLECULES.find((x) => x.id === id)?.formula ?? id
 }
 
 function moleculeDropdown(
@@ -587,9 +654,7 @@ export function mountShell(app: HTMLElement): {
           <div class="viewport-toast" id="viewport-toast" hidden role="status" aria-live="polite"></div>
           <div class="viewport-hint" id="viewport-hint">Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect</div>
           <div class="scale-ruler" id="scale-ruler" aria-label="Vertical distance scale"></div>
-          <div class="legend" id="legend" hidden>
-            <span class="legend-swatch rich"></span> Electron cloud (δ−)
-          </div>
+          <div class="legend" id="legend" hidden></div>
         </main>
         <aside class="panel panel-right" id="panel-right"></aside>
       </div>
@@ -739,7 +804,8 @@ export function bindControls(
       handlers.onBuilderLoadVisualizer()
     }
     if (t.hasAttribute('data-builder-load-induced')) {
-      handlers.onBuilderLoadInduced()
+      const side = t.getAttribute('data-builder-load-induced')
+      if (side === 'A' || side === 'B') handlers.onBuilderLoadInduced(side)
     }
     if (t.dataset.snapBond !== undefined) {
       handlers.onBuilderSnapBond(parseInt(t.dataset.snapBond, 10))
@@ -930,10 +996,7 @@ export function bindControls(
     })
 
     const cloudOpacity = cloudOpacityForState(state)
-    const showLegend = state.overlays.enColors || cloudOpacity > 0.05
-    legend.hidden = !showLegend
-    legend.toggleAttribute('hidden', !showLegend)
-    legend.style.display = showLegend ? 'flex' : 'none'
+    syncViewportLegend(legend, state)
 
     const viewActive = builder && state.builder.tool === 'view'
     const bondActive = builder && state.builder.tool === 'bond'
@@ -983,7 +1046,6 @@ export function bindControls(
         : null
     const focusAtom = resolved.atoms.find((a) => a.index === focusAtomIdx)
     const angles = measuredAngles(resolved, focusAtomIdx)
-    const molB = MOLECULES.find((m) => m.id === state.moleculeBId)
     const vsepr = builder
       ? suggestVsepr(
           state.builder,
@@ -999,9 +1061,23 @@ export function bindControls(
           name: state.customMolecule.name,
         }
       : null
+    const customOptA = state.customMoleculeA
+      ? {
+          formula: state.customMoleculeA.formula,
+          name: state.customMoleculeA.name,
+        }
+      : null
+    const customOptB = state.customMoleculeB
+      ? {
+          formula: state.customMoleculeB.formula,
+          name: state.customMoleculeB.name,
+        }
+      : null
     const canUndo = state.builderPast.length > 0
     const canRedo = state.builderFuture.length > 0
     const canLoad = state.builder.atoms.length > 0
+    const imfLoadLabelA = moleculeFormula(state.inducedMoleculeAId, customOptA)
+    const imfLoadLabelB = moleculeFormula(state.moleculeBId, customOptB)
 
     // In the visualizer, keep every overlay visible; focus only checks the relevant ones.
     const overlaysHtml = OVERLAY_META.filter((o) =>
@@ -1065,7 +1141,7 @@ export function bindControls(
                   ? `Click an atom to bond it to selected ${selectedAtom?.element ?? 'atom'} (order ${state.builder.bondOrder}). Esc or click Bond again to cancel.`
                   : 'Select an atom first, then click another to bond them. Esc or click Bond again to cancel.'
                 : state.builder.tool === 'view'
-                  ? 'Drag the molecule to rotate it. Drag empty space to pan. Click an atom to select. Esc or click View again to exit.'
+                  ? 'Drag the molecule to rotate (Shift-drag to roll). Drag empty space to pan. Click an atom to select. Esc or click View again to exit.'
                   : 'Add grows from the highlighted central atom. Replace swaps the selected atom.'
           }</p>
           ${paletteHtml(activePaletteEl)}
@@ -1196,19 +1272,26 @@ export function bindControls(
 
         <section class="control-block">
           <h2>Study</h2>
-          <div class="builder-history">
-            <button type="button" class="tool-btn" data-builder-load-viz ${canLoad ? '' : 'disabled'}>
+          <div class="builder-history builder-history-study">
+            <button type="button" class="tool-btn builder-study-viz" data-builder-load-viz ${canLoad ? '' : 'disabled'}>
               Visualizer
             </button>
-            <button type="button" class="tool-btn" data-builder-load-induced ${canLoad ? '' : 'disabled'}>
-              IMF Visualizer
+            <button type="button" class="tool-btn" data-builder-load-induced="A"
+              title="Load this structure as Molecule A (${imfLoadLabelA}) in the IMF Visualizer"
+              ${canLoad ? '' : 'disabled'}>
+              IMF · A · ${imfLoadLabelA}
+            </button>
+            <button type="button" class="tool-btn" data-builder-load-induced="B"
+              title="Load this structure as Molecule B (${imfLoadLabelB}) in the IMF Visualizer"
+              ${canLoad ? '' : 'disabled'}>
+              IMF · B · ${imfLoadLabelB}
             </button>
           </div>
         </section>
 
         <section class="control-block">
           <h2>View &amp; Overlays</h2>
-          <label class="field slider-field">
+          <label class="field slider-field cloud-slider-field" style="--cloud: ${cloudOpacity.toFixed(4)}">
             <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(cloudOpacity * 100)}%</strong></span>
             <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${cloudOpacity}" aria-label="Electron cloud visibility" />
             <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
@@ -1232,7 +1315,7 @@ export function bindControls(
             'molecule-select',
             induced ? state.inducedMoleculeAId : state.moleculeId,
             induced ? 'Molecule A' : 'Molecule',
-            customOpt,
+            induced ? customOptA : customOpt,
           )}
         </div>
         ${
@@ -1240,7 +1323,7 @@ export function bindControls(
             ? `
           <div class="field">
             <span class="field-label">Molecule B</span>
-            ${moleculeDropdown('molecule-b-select', state.moleculeBId, 'Molecule B', customOpt)}
+            ${moleculeDropdown('molecule-b-select', state.moleculeBId, 'Molecule B', customOptB)}
           </div>
         `
             : ''
@@ -1251,7 +1334,7 @@ export function bindControls(
           ? `
       <section class="control-block induced-block">
         <h2>Arrangement</h2>
-        <label class="field slider-field">
+        <label class="field slider-field separation-slider-field" style="--sep: ${((state.separation - 2.5) / 7.5).toFixed(4)}">
           <span class="field-label">Distance = <strong id="separation-readout">${state.separation.toFixed(1)} Å</strong></span>
           <input id="separation-slider" type="range" min="2.5" max="10" step="0.1" value="${state.separation}" aria-label="Molecule separation" />
           <span class="slider-ends"><span>Close</span><span>Far</span></span>
@@ -1287,7 +1370,7 @@ export function bindControls(
             <option value="spaceFill" ${state.representation === 'spaceFill' ? 'selected' : ''}>Space-filling</option>
           </select>
         </label>
-        <label class="field slider-field compact">
+        <label class="field slider-field compact cloud-slider-field" style="--cloud: ${cloudOpacity.toFixed(4)}">
           <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(cloudOpacity * 100)}%</strong></span>
           <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${cloudOpacity}" aria-label="Electron cloud visibility" />
           <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
@@ -1301,28 +1384,36 @@ export function bindControls(
     `
     }
 
+    const molBDef = resolvedB?.def ?? null
     const inducedFacts =
-      induced && interaction && molB
+      induced && interaction && molBDef
         ? `
-          <div><dt>Pair</dt><dd>${def.formula} + ${molB.formula}</dd></div>
+          <div><dt>Pair</dt><dd>${def.formula} + ${molBDef.formula}</dd></div>
           <div><dt>Strength</dt><dd id="inspect-strength"><span class="strength-${interaction.strengthLabel.toLowerCase()}">${interaction.strengthLabel}</span> · <span id="inspect-strength-pct">${Math.round(interaction.strength * 100)}%</span></dd></div>
           <div><dt>Type</dt><dd id="inspect-type">${interaction.interactionType}</dd></div>
           <div><dt>A · ${def.formula}</dt><dd id="inspect-mol-a" class="${interaction.basePolarA ? 'polar-yes' : 'polar-no'}">${interaction.basePolarA ? 'Polar' : 'Nonpolar'}</dd></div>
-          <div><dt>B · ${molB.formula}</dt><dd id="inspect-mol-b" class="${interaction.basePolarB ? 'polar-yes' : 'polar-no'}">${interaction.basePolarB ? 'Polar' : 'Nonpolar'}</dd></div>
+          <div><dt>B · ${molBDef.formula}</dt><dd id="inspect-mol-b" class="${interaction.basePolarB ? 'polar-yes' : 'polar-no'}">${interaction.basePolarB ? 'Polar' : 'Nonpolar'}</dd></div>
         `
         : ''
 
+    const imfExplain = interaction
+      ? imfTypeExplanation(interaction.interactionType)
+      : null
     const hbondDistLabel = interaction?.hydrogenBonds.length
       ? interaction.hydrogenBonds
           .map((hb) => `${hb.distance.toFixed(1)} Å`)
           .join(', ')
       : ''
-    const hbondCallout =
-      induced && interaction
+    const imfTypeCallout =
+      induced && interaction && imfExplain
         ? `
-      <div id="inspect-hbond" class="hbond-callout" ${interaction.hydrogenBonds.length ? '' : 'hidden'}>
-        <strong class="hbond-title">Hydrogen bonding (<span id="inspect-hbond-dist">${hbondDistLabel}</span>)</strong>
-        <p>An H on N, O, or F strongly attracts a lone pair on a nearby N, O, or F, making it stronger than regular dipole attractions.</p>
+      <div id="inspect-imf-type" class="imf-callout${interaction.interactionType === 'Hydrogen bonding' ? ' imf-callout-hbond' : ''}" data-imf-type="${interaction.interactionType}">
+        <strong class="imf-callout-title" id="inspect-imf-title">${
+          interaction.interactionType === 'Hydrogen bonding' && hbondDistLabel
+            ? `Hydrogen bonding (<span id="inspect-hbond-dist">${hbondDistLabel}</span>)`
+            : imfExplain.title
+        }</strong>
+        <p id="inspect-imf-body">${imfExplain.body}</p>
       </div>`
         : ''
 
@@ -1456,7 +1547,7 @@ export function bindControls(
                 ? `<p class="verdict">${polarity.verdict}</p>`
                 : ''
         }
-        ${hbondCallout}
+        ${imfTypeCallout}
       </section>
     `
   }
