@@ -3,7 +3,6 @@ import type { BuilderState } from './builder'
 
 export type LabMode =
   | 'geometry'
-  | 'bonds'
   | 'polarity'
   | 'induced'
   | 'builder'
@@ -26,7 +25,7 @@ export interface MoleculeOrientation {
 }
 
 export interface LabState {
-  /** Molecule shown in Geometry / Bonds / Polarity */
+  /** Molecule shown in Geometry / Polarity */
   moleculeId: string
   mode: LabMode
   representation: Representation
@@ -88,11 +87,7 @@ export const DEFAULT_ORIENTATION: MoleculeOrientation = { x: 0, y: 0, z: 0 }
 /** Top-level workspace tabs in the header. */
 export type TopTab = 'visualizer' | 'induced' | 'builder'
 
-export const VISUALIZER_MODES: LabMode[] = [
-  'geometry',
-  'bonds',
-  'polarity',
-]
+export const VISUALIZER_MODES: LabMode[] = ['geometry', 'polarity']
 
 export function isVisualizerMode(mode: LabMode): boolean {
   return VISUALIZER_MODES.includes(mode)
@@ -133,15 +128,12 @@ export function overlaysForMode(mode: LabMode): OverlayState {
         ...DEFAULT_OVERLAYS,
         bondAngles: true,
         lonePairs: true,
-      }
-    case 'bonds':
-      return {
-        ...DEFAULT_OVERLAYS,
         bondLengths: true,
       }
     case 'polarity':
       return {
         ...DEFAULT_OVERLAYS,
+        lonePairs: true,
         bondDipoles: true,
         netDipole: true,
         enColors: true,

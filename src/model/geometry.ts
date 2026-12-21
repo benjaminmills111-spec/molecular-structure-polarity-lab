@@ -1,5 +1,6 @@
 import { defaultBondLength } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
+import { ionicCation } from './ionic'
 import type { LabState } from './types'
 
 export interface ResolvedAtom {
@@ -16,6 +17,10 @@ export interface ResolvedBond {
   a: number
   b: number
   order: 1 | 2 | 3
+  /** Electron transfer (metal–nonmetal or -onium salt); `order` is electrons moved. */
+  ionic: boolean
+  /** Atom index that gives electrons away when `ionic`, else null. */
+  cation: number | null
   length: number
   /** Midpoint in world space */
   midpoint: Vec3
@@ -162,11 +167,14 @@ export function resolveMolecule(
 
   const bonds: ResolvedBond[] = bondMeta.map((bond, index) => {
     const length = distance(positions[bond.a], positions[bond.b])
+    const cation = ionicCation(def.atoms, bondMeta, bond)
     return {
       index,
       a: bond.a,
       b: bond.b,
       order: bond.order,
+      ionic: cation !== null,
+      cation,
       length,
       midpoint: midpoint(positions[bond.a], positions[bond.b]),
     }

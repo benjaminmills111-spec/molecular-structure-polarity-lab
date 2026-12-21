@@ -1,5 +1,6 @@
 import type { ResolvedMolecule } from '../model/geometry'
 import { formatFormalCharge } from '../model/formalCharge'
+import { ionFragments } from '../model/ionic'
 import {
   findAllHeavyRings,
   placeAllHeavyRings,
@@ -98,6 +99,10 @@ const LP_DOT_SEP = 3.2
 const LP_DOT_R = 2.2
 const FC_BASE_DIST = 15.5
 const FC_PAD = 9
+/** Extra separation pushed between ions so their brackets don't collide. */
+const IONIC_GAP = 26
+/** Bracket clearance around an ion's atoms (clears lone-pair dots). */
+const BRACKET_PAD = 25
 
 function formalChargeDistance(lonePairDirs: number[]): number {
   if (!lonePairDirs.length) return FC_BASE_DIST
@@ -184,7 +189,10 @@ function escapeXml(s: string): string {
 }
 
 /** Center content in an expandable viewBox (scroll when large — never shrink atoms). */
-function fitPositions(pos: Map<number, Pt>): { svgW: number; svgH: number } {
+function fitPositions(
+  pos: Map<number, Pt>,
+  pad = 40,
+): { svgW: number; svgH: number } {
   let minX = Infinity
   let maxX = -Infinity
   let minY = Infinity
@@ -195,7 +203,6 @@ function fitPositions(pos: Map<number, Pt>): { svgW: number; svgH: number } {
     minY = Math.min(minY, p.y)
     maxY = Math.max(maxY, p.y)
   }
-  const pad = 40
   const svgW = Math.max(W, Math.ceil(maxX - minX + pad * 2))
   const svgH = Math.max(H, Math.ceil(maxY - minY + pad * 2))
   const midX = (minX + maxX) / 2
@@ -720,8 +727,42 @@ export function renderLewisSvg(
     }
   }
 
+  // Ionic compounds: split into ions (pieces joined by covalent bonds) and
+  // nudge them apart so each can sit in its own [ ]ⁿ± bracket.
+  const ionicBonds = bonds.filter((b) => b.ionic)
+  const fragments = ionicBonds.length ? ionFragments(denseAtoms, bonds) : []
+  const fragmentOf = new Map<number, number>()
+  fragments.forEach((f, fi) => f.atoms.forEach((i) => fragmentOf.set(i, fi)))
+  if (ionicBonds.length) {
+    for (const b of ionicBonds) {
+      const fa = fragmentOf.get(b.a)
+      const fb = fragmentOf.get(b.b)
+      if (fa === undefined || fb === undefined || fa === fb) continue
+      const rootA = fragments[fa].atoms.includes(centerIdx)
+      const rootB = fragments[fb].atoms.includes(centerIdx)
+      const moveB = rootA
+        ? true
+        : rootB
+          ? false
+          : fragments[fb].atoms.length <= fragments[fa].atoms.length
+      const [from, to, movedFrag] = moveB ? [b.a, b.b, fb] : [b.b, b.a, fa]
+      const pFrom = pos.get(from)
+      const pTo = pos.get(to)
+      if (!pFrom || !pTo) continue
+      const len = Math.hypot(pTo.x - pFrom.x, pTo.y - pFrom.y) || 1
+      const ux = (pTo.x - pFrom.x) / len
+      const uy = (pTo.y - pFrom.y) / len
+      for (const i of fragments[movedFrag].atoms) {
+        const p = pos.get(i)
+        if (p) pos.set(i, { x: p.x + ux * IONIC_GAP, y: p.y + uy * IONIC_GAP })
+      }
+    }
+    ;({ svgW, svgH } = fitPositions(pos, 56))
+  }
+
   const bondLines: string[] = []
   for (const b of bonds) {
+    if (b.ionic) continue
     const pa = pos.get(b.a)
     const pb = pos.get(b.b)
     if (!pa || !pb) continue
@@ -750,6 +791,8 @@ export function renderLewisSvg(
   const neighborsOf = (atomIndex: number): Pt[] => {
     const neighbors: Pt[] = []
     for (const b of bonds) {
+      // Lone pairs of an ion spread as if the counter-ion were not there ([:Cl:]⁻).
+      if (b.ionic) continue
       if (b.a === atomIndex) {
         const nb = pos.get(b.b)
         if (nb) neighbors.push(nb)
@@ -799,7 +842,11 @@ export function renderLewisSvg(
       `<text class="lewis-atom${isSel ? ' is-selected' : ''}" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${escapeXml(atom.element)}</text>`,
     )
     const fc = formalChargeByIndex?.[atom.index] ?? 0
-    if (fc !== 0) {
+    // A bracketed monatomic anion carries its charge on the bracket instead.
+    const fi = fragmentOf.get(atom.index)
+    const bracketsOwnCharge =
+      fi !== undefined && fragments[fi].atoms.length === 1 && fragments[fi].role === 'anion'
+    if (fc !== 0 && !bracketsOwnCharge) {
       const label = formatFormalCharge(fc)
       const d = formalChargeDistance(lpDirsByAtom.get(atom.index) ?? [])
       const cx = p.x + Math.cos(FORMAL_CHARGE_ANGLE) * d
@@ -811,6 +858,29 @@ export function renderLewisSvg(
     }
   }
 
+  const ionBrackets: string[] = []
+  for (const frag of fragments) {
+    // Monatomic cations read as Na⁺ with no brackets.
+    if (frag.atoms.length === 1 && frag.role !== 'anion') continue
+    const pts = frag.atoms.map((i) => pos.get(i)).filter((p): p is Pt => !!p)
+    if (!pts.length) continue
+    const x0 = Math.min(...pts.map((p) => p.x)) - BRACKET_PAD
+    const x1 = Math.max(...pts.map((p) => p.x)) + BRACKET_PAD
+    const y0 = Math.min(...pts.map((p) => p.y)) - BRACKET_PAD
+    const y1 = Math.max(...pts.map((p) => p.y)) + BRACKET_PAD
+    const t = 6
+    ionBrackets.push(
+      `<path class="lewis-bracket" d="M${(x0 + t).toFixed(1)} ${y0.toFixed(1)} H${x0.toFixed(1)} V${y1.toFixed(1)} H${(x0 + t).toFixed(1)}" />`,
+      `<path class="lewis-bracket" d="M${(x1 - t).toFixed(1)} ${y0.toFixed(1)} H${x1.toFixed(1)} V${y1.toFixed(1)} H${(x1 - t).toFixed(1)}" />`,
+    )
+    const charge = frag.atoms.reduce((s, i) => s + (formalChargeByIndex?.[i] ?? 0), 0)
+    if (charge !== 0) {
+      ionBrackets.push(
+        `<text class="lewis-fc ${charge > 0 ? 'fc-pos' : 'fc-neg'}" x="${(x1 + 3).toFixed(1)}" y="${(y0 + 2).toFixed(1)}" text-anchor="start" dominant-baseline="central">${escapeXml(formatFormalCharge(charge))}</text>`,
+      )
+    }
+  }
+
   const isScrollable = svgW > W || svgH > H
   return `
     <svg class="lewis-svg${isScrollable ? ' is-scrollable' : ''}"${isScrollable ? ` width="${svgW}" height="${svgH}" style="width:${svgW}px;height:${svgH}px"` : ''} viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="2D Lewis structure of ${escapeXml(def.formula)}">
@@ -818,6 +888,7 @@ export function renderLewisSvg(
       <g class="lewis-dots">${lpDots.join('')}</g>
       <g class="lewis-atoms">${atomLabels.join('')}</g>
       <g class="lewis-formal-charges">${fcMarks.join('')}</g>
+      <g class="lewis-ions">${ionBrackets.join('')}</g>
     </svg>
   `
 }

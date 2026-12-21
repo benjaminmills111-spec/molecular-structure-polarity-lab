@@ -35,21 +35,30 @@ export function formatFormalChargeSuper(fc: number): string {
 }
 
 /**
- * Formal charge per atom: FC = V − 2·lonePairs − Σ(bond orders).
- * Unsupported elements yield 0 (no label). Indexed by `atom.index`.
+ * Formal charge per atom: FC = V − 2·lonePairs − Σ(covalent bond orders).
+ * Ionic bonds share no electrons, so for ions this gives the ion charge
+ * (Na⁺: 1 − 0 − 0; Cl⁻ with 4 lone pairs: 7 − 8 − 0).
+ * Transition metals (no fixed V) get the electrons they hand over (Fe in
+ * FeCl₃ → 3+). Other unsupported elements yield 0 (no label). Indexed by
+ * `atom.index`.
  */
 export function formalCharges(resolved: ResolvedMolecule): number[] {
   const maxIdx = resolved.atoms.reduce((m, a) => Math.max(m, a.index), 0)
   const out = Array.from({ length: maxIdx + 1 }, () => 0)
   const bondSum = new Map<number, number>()
+  const lost = new Map<number, number>()
   for (const b of resolved.bonds) {
+    if (b.ionic) {
+      if (b.cation !== null) lost.set(b.cation, (lost.get(b.cation) ?? 0) + b.order)
+      continue
+    }
     bondSum.set(b.a, (bondSum.get(b.a) ?? 0) + b.order)
     bondSum.set(b.b, (bondSum.get(b.b) ?? 0) + b.order)
   }
   for (const atom of resolved.atoms) {
     const V = valenceElectrons(atom.element)
     if (V === null) {
-      out[atom.index] = 0
+      out[atom.index] = lost.get(atom.index) ?? 0
       continue
     }
     const bonding = bondSum.get(atom.index) ?? 0

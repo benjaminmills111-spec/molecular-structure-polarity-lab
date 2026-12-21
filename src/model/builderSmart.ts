@@ -7,6 +7,7 @@ import {
   type BuilderState,
 } from './builder'
 import type { ResolvedMolecule } from './geometry'
+import { isIonicBond } from './ionic'
 import {
   findAllHeavyRings,
   placeAllHeavyRings,
@@ -37,13 +38,91 @@ export interface VseprSuggestion {
   canSnap: boolean
 }
 
-function ligandsOfCentral(bonds: BuilderBond[], center: number): number[] {
+function bondIsIonic(builder: BuilderState, b: BuilderBond): boolean {
+  return isIonicBond(builder.atoms, builder.bonds, b)
+}
+
+/** Covalent neighbors of `center` (ionic attractions are not VSEPR domains). */
+function ligandsOfCentral(builder: BuilderState, center: number): number[] {
   const ids: number[] = []
-  for (const b of bonds) {
+  for (const b of builder.bonds) {
+    if (bondIsIonic(builder, b)) continue
     if (b.a === center) ids.push(b.b)
     else if (b.b === center) ids.push(b.a)
   }
   return [...new Set(ids)]
+}
+
+/** Counter-ions held to `center` by ionic bonds. */
+function ionicPartnersOf(builder: BuilderState, center: number): number[] {
+  const ids: number[] = []
+  for (const b of builder.bonds) {
+    if (!bondIsIonic(builder, b)) continue
+    if (b.a === center) ids.push(b.b)
+    else if (b.b === center) ids.push(b.a)
+  }
+  return [...new Set(ids)]
+}
+
+/**
+ * Most open direction around an atom whose bonds / lone pairs point along
+ * `occupied`: the opposite of a domain, or the middle of a pair or face of
+ * domains, whichever stays farthest from every domain. Ties lean away from
+ * `avoid` (bonds), then toward `prefer`. Null when nothing is occupied.
+ */
+function bestGapDir(
+  occupied: Vec3[],
+  prefer: Vec3 | null,
+  avoid: Vec3[] = [],
+): Vec3 | null {
+  if (!occupied.length) return null
+  const dirs = occupied.map((d) => normalize(d))
+  const avoidDirs = avoid.map((d) => normalize(d))
+  const candidates: Vec3[] = dirs.map((d) => [-d[0], -d[1], -d[2]] as Vec3)
+  for (let i = 0; i < dirs.length; i++) {
+    for (let j = i + 1; j < dirs.length; j++) {
+      const s = add(dirs[i], dirs[j])
+      if (Math.hypot(s[0], s[1], s[2]) > 1e-3) candidates.push(normalize(s))
+      for (let k = j + 1; k < dirs.length; k++) {
+        const f = add(s, dirs[k])
+        if (Math.hypot(f[0], f[1], f[2]) > 1e-3) candidates.push(normalize(f))
+      }
+    }
+  }
+  let best: Vec3 | null = null
+  let bestScore = -Infinity
+  for (const c of candidates) {
+    const closest = Math.max(...dirs.map((d) => dot(c, d)))
+    const closestBond = avoidDirs.length ? Math.max(...avoidDirs.map((d) => dot(c, d))) : 0
+    const score = -closest - 0.25 * closestBond + (prefer ? 0.1 * dot(c, prefer) : 0)
+    if (score > bestScore) {
+      bestScore = score
+      best = c
+    }
+  }
+  return best
+}
+
+/**
+ * Direction for each counter-ion: the most open gap between the atom's bonds
+ * and lone-pair lobes (so no lobe sits on the ionic attraction), else where it
+ * already points.
+ */
+function ionicPartnerDirs(
+  partners: number[],
+  oldDirs: Map<number, Vec3>,
+  bondDirs: Vec3[],
+  lonePairDirs: Vec3[],
+): Map<number, Vec3> {
+  const out = new Map<number, Vec3>()
+  const bonds = [...bondDirs]
+  for (const p of partners) {
+    const old = oldDirs.get(p) ?? [1, 0, 0]
+    const dir = bestGapDir([...bonds, ...lonePairDirs], old, bonds) ?? old
+    out.set(p, dir)
+    bonds.push(dir)
+  }
+  return out
 }
 
 /** Atom with the most bonds (prefer non-H, then higher bond-order sum on ties). */
@@ -218,7 +297,7 @@ export function suggestVsepr(
   const c = centerIndex
   const centerAtom = builder.atoms[c]
   if (!centerAtom) return null
-  const ligands = ligandsOfCentral(builder.bonds, c)
+  const ligands = ligandsOfCentral(builder, c)
   const classified = classifyVsepr(ligands.length, centerAtom.lonePairs)
   if (!classified) return null
   return { central: c, ...classified }
@@ -232,7 +311,7 @@ export function suggestVseprForResolved(
   const center = resolved.atoms.find((a) => a.index === centerIndex)
   if (!center) return null
   const bondedAtoms = resolved.bonds.filter(
-    (b) => b.a === centerIndex || b.b === centerIndex,
+    (b) => !b.ionic && (b.a === centerIndex || b.b === centerIndex),
   ).length
   const classified = classifyVsepr(bondedAtoms, center.lonePairs)
   if (!classified) return null
@@ -430,7 +509,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
   if (!suggestion?.canSnap) return builder
 
   const c = builder.centralAtom
-  const ligands = ligandsOfCentral(builder.bonds, c)
+  const ligands = ligandsOfCentral(builder, c)
   const slots = electronDomainSlots(
     suggestion.stericNumber,
     suggestion.bondedAtoms,
@@ -521,6 +600,32 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
     const targetPos = add(centerPos, scale(orientedLigandDirs[slot], len))
     const shift = sub(targetPos, oldPos[ligand])
     for (const member of collectSubtree(builder.bonds, ligand, c)) {
+      nextPositions[member] = add(oldPos[member], shift)
+    }
+  }
+
+  // Counter-ions on the center sit off a free lone pair at the typical distance.
+  const partners = ionicPartnersOf(builder, c)
+  const oldDirs = new Map<number, Vec3>()
+  for (const p of partners) {
+    const d = sub(oldPos[p], oldPos[c])
+    oldDirs.set(p, Math.hypot(d[0], d[1], d[2]) > 1e-6 ? normalize(d) : [1, 0, 0])
+  }
+  const partnerDirs = ionicPartnerDirs(
+    partners,
+    oldDirs,
+    orientedLigandDirs,
+    orientedLonePairDirs,
+  )
+  for (const p of partners) {
+    const dir = partnerDirs.get(p)!
+    const len = defaultBondLength(
+      centralEl,
+      builder.atoms[p].element,
+      bondOrderBetween(builder.bonds, c, p),
+    )
+    const shift = sub(add(centerPos, scale(dir, len)), oldPos[p])
+    for (const member of collectSubtree(builder.bonds, p, c)) {
       nextPositions[member] = add(oldPos[member], shift)
     }
   }
@@ -832,19 +937,29 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
   if (builder.atoms.length < 2) return builder
   builder = syncAutoLonePairs(builder)
 
+  // VSEPR domains come from covalent bonds only; ionic partners are placed separately.
+  const fullAdj = new Map<number, number[]>()
   const adj = new Map<number, number[]>()
+  const ionicAdj = new Map<number, number[]>()
   const bondOrderMap = new Map<string, 1 | 2 | 3>()
-  for (let i = 0; i < builder.atoms.length; i++) adj.set(i, [])
+  for (let i = 0; i < builder.atoms.length; i++) {
+    fullAdj.set(i, [])
+    adj.set(i, [])
+    ionicAdj.set(i, [])
+  }
   for (const b of builder.bonds) {
-    adj.get(b.a)?.push(b.b)
-    adj.get(b.b)?.push(b.a)
+    fullAdj.get(b.a)?.push(b.b)
+    fullAdj.get(b.b)?.push(b.a)
+    const target = bondIsIonic(builder, b) ? ionicAdj : adj
+    target.get(b.a)?.push(b.b)
+    target.get(b.b)?.push(b.a)
     bondOrderMap.set(`${b.a}:${b.b}`, b.order)
     bondOrderMap.set(`${b.b}:${b.a}`, b.order)
   }
 
   const rings = findAllHeavyRings(builder.atoms, builder.bonds)
   if (rings.length > 0) {
-    return snapCyclicMoleculeToVsepr(builder, rings, adj, bondOrderMap)
+    return snapCyclicMoleculeToVsepr(builder, rings, fullAdj, bondOrderMap)
   }
 
   const root = builder.centralAtom
@@ -856,21 +971,68 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
 
   const placed = new Set<number>([root])
   const parentOf = new Map<number, number>()
+  const ionicChild = new Set<number>()
   const queue: number[] = [root]
+
+  const placeIonicPartners = (u: number, bondDirs: Vec3[], lonePairDirs: Vec3[]) => {
+    const kids = (ionicAdj.get(u) ?? []).filter((v) => !placed.has(v))
+    if (!kids.length) return
+    const oldDirs = new Map<number, Vec3>()
+    for (const v of kids) {
+      const d = sub(builder.atoms[v].position, builder.atoms[u].position)
+      oldDirs.set(v, Math.hypot(d[0], d[1], d[2]) > 1e-6 ? normalize(d) : [1, 0, 0])
+    }
+    const parent = parentOf.get(u)
+    const taken =
+      parent !== undefined && ionicChild.has(u)
+        ? [...bondDirs, normalize(sub(positions[parent], positions[u]))]
+        : bondDirs
+    const dirs = ionicPartnerDirs(kids, oldDirs, taken, lonePairDirs)
+    for (const v of kids) {
+      const len = defaultBondLength(
+        builder.atoms[u].element,
+        builder.atoms[v].element,
+        bondOrderMap.get(`${u}:${v}`) ?? 1,
+      )
+      positions[v] = add(positions[u], scale(dirs.get(v)!, len))
+      placed.add(v)
+      parentOf.set(v, u)
+      ionicChild.add(v)
+      queue.push(v)
+    }
+  }
 
   while (queue.length > 0) {
     const u = queue.shift()!
     const parent = parentOf.get(u) ?? null
+    const viaIonic = ionicChild.has(u)
     const neighbors = adj.get(u) ?? []
     const children = neighbors.filter((v) => !placed.has(v))
     const lp = builder.atoms[u].lonePairs
     const sn = neighbors.length + lp
-    const slots = electronDomainSlots(sn, neighbors.length, lp)
-    if (!slots || slots.ligandDirs.length < neighbors.length) continue
+    const slots = sn > 0 ? electronDomainSlots(sn, neighbors.length, lp) : null
+    if (!slots || slots.ligandDirs.length < neighbors.length) {
+      placeIonicPartners(u, [], [])
+      continue
+    }
 
-    if (parent === null) {
+    if (parent === null || viaIonic) {
+      let ligandDirs = slots.ligandDirs.map((d) => normalize(d))
+      let lpDirs = slots.lonePairDirs.map((d) => normalize(d))
+      if (parent !== null) {
+        // Reached through an ionic bond: turn the most open gap toward the counter-ion.
+        const toParent = normalize(sub(positions[parent], positions[u]))
+        const bondSlots = ligandDirs.slice(0, neighbors.length)
+        const gap = bestGapDir([...bondSlots, ...lpDirs], null, bondSlots)
+        const rot = gap ? rotationFromUnitVectors(gap, toParent) : null
+        if (rot) {
+          ligandDirs = ligandDirs.map((d) => normalize(rotateVector(d, rot.axis, rot.angle)))
+          lpDirs = lpDirs.map((d) => normalize(rotateVector(d, rot.axis, rot.angle)))
+        }
+      }
       children.forEach((child, k) => {
-        const dir = normalize(slots.ligandDirs[k])
+        const dir = ligandDirs[k]
+        if (!dir) return
         const order = bondOrderMap.get(`${u}:${child}`) ?? 1
         const len = defaultBondLength(
           builder.atoms[u].element,
@@ -886,9 +1048,8 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
         parentOf.set(child, u)
         queue.push(child)
       })
-      if (slots.lonePairDirs.length > 0) {
-        lonePairDirsByAtom[u] = slots.lonePairDirs.map((d) => normalize(d))
-      }
+      if (lpDirs.length > 0) lonePairDirsByAtom[u] = lpDirs
+      placeIonicPartners(u, ligandDirs.slice(0, neighbors.length), lpDirs)
       continue
     }
 
@@ -962,6 +1123,7 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
     if (orientedLps.length > 0) {
       lonePairDirsByAtom[u] = orientedLps
     }
+    placeIonicPartners(u, orientedLigands.slice(0, neighbors.length), orientedLps)
   }
 
   return {

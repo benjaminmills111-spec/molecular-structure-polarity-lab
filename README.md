@@ -10,7 +10,7 @@ Three top-level tabs:
 
 | Tab | What students do |
 |-----|------------------|
-| **Molecule Visualizer** | Inspect a catalog molecule with Geometry, Bonds, or Polarity focus |
+| **Molecule Visualizer** | Inspect a catalog molecule with Geometry or Polarity focus |
 | **Intermolecular Force Visualizer** | Pair two molecules, change distance/orientation, and read IMF type and strength |
 | **Molecule Builder** | Build a structure (periodic table, bonds, VSEPR snap), then load it into Study |
 
@@ -37,14 +37,13 @@ The `dist/` folder is a static site you can host or embed.
 | Parameter | Values | Purpose |
 |-----------|--------|---------|
 | `molecule` | `h2`, `cl2`, `o2`, `hcl`, `hf`, `co2`, `becl2`, `bf3`, `ch4`, `nh3`, `h2o`, `ch3cl`, `pcl5`, `sf6` | Starting catalog molecule (Visualizer / IMF A) |
-| `mode` | `geometry`, `bonds`, `polarity`, `induced`, `builder` | Starting workspace / Visualizer focus |
+| `mode` | `geometry`, `polarity`, `induced`, `builder` | Starting workspace / Visualizer focus (`bonds` still opens Geometry) |
 | `embed` | `1` | Compact chrome for iframe lessons |
 
 Examples:
 
-- Geometry focus: `/?molecule=nh3&mode=geometry`
+- Geometry focus (angles, lone pairs, bond lengths): `/?molecule=nh3&mode=geometry`
 - Polarity focus: `/?molecule=h2o&mode=polarity`
-- Bond lengths: `/?molecule=o2&mode=bonds`
 - IMF Visualizer: `/?molecule=h2o&mode=induced`
 - Molecule Builder: `/?mode=builder`
 - Embed: `/?molecule=co2&mode=polarity&embed=1`
@@ -68,7 +67,7 @@ Examples:
 
 - Rotate the molecule; switch ball-and-stick or space-filling representation
 - Adjust electron-cloud visibility; toggle overlays (bond angles, lone pairs, bond lengths, EN coloring, bond dipoles, net dipole)
-- Use Geometry / Bonds / Polarity focus to emphasize the matching overlays
+- Use Geometry or Polarity focus to emphasize the matching overlays
 - Click an atom to inspect it; read geometry, polarity verdict, and notes in the Inspector
 - View a 2D Lewis structure alongside the 3D model
 

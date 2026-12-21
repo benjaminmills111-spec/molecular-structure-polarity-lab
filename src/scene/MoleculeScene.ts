@@ -333,6 +333,8 @@ export class MoleculeScene {
   private pointerDownHit: { side: 'A' | 'B'; index: number } | null = null
   private draggingAtom: number | null = null
   private draggingInduced: 'A' | 'B' | null = null
+  /** True once a molecule grab moves past the click threshold (a real rotate). */
+  private inducedDragMoved = false
   private lastDragClient = { x: 0, y: 0 }
   /** Trailing timer for throttled IMF live-cloud updates while dragging. */
   private inducedLiveTimer: ReturnType<typeof setTimeout> | null = null
@@ -392,6 +394,7 @@ export class MoleculeScene {
     this.pointerDownHit = this.hitAtom(event)
     this.draggingAtom = null
     this.draggingInduced = null
+    this.inducedDragMoved = false
     if (
       this.builderActive &&
       !this.builderViewActive &&
@@ -415,16 +418,13 @@ export class MoleculeScene {
     } else if (this.inducedActive && this.onInducedRotate) {
       const side = this.hitInducedMolecule(event)
       if (side) {
-        // Start direct 3D rotation of Molecule A or B; orbit disabled until pointer up
+        // Grab Molecule A or B; clouds only fade once the pointer actually moves,
+        // so a click to select an atom leaves them alone.
         this.draggingInduced = side
         this.lastDragClient = { x: event.clientX, y: event.clientY }
         this.controls.enabled = false
         this.renderer.domElement.setPointerCapture(event.pointerId)
         this.renderer.domElement.style.cursor = 'grabbing'
-        this.fadeOutElectronClouds()
-        // First live refresh soon so the dim cloud picks up induction quickly.
-        this.lastInducedLiveAt = 0
-        this.scheduleInducedLiveClouds()
       }
     }
   }
@@ -564,6 +564,17 @@ export class MoleculeScene {
 
   private onPointerMove = (event: PointerEvent) => {
     if (this.draggingInduced) {
+      if (!this.inducedDragMoved) {
+        const tx = event.clientX - this.pointerDownClient.x
+        const ty = event.clientY - this.pointerDownClient.y
+        if (tx * tx + ty * ty <= 36) return
+        this.inducedDragMoved = true
+        if (!this.builderViewActive) {
+          this.fadeOutElectronClouds()
+          // First live refresh soon so the dim cloud picks up induction quickly.
+          this.lastInducedLiveAt = 0
+        }
+      }
       const dx = event.clientX - this.lastDragClient.x
       const dy = event.clientY - this.lastDragClient.y
       this.lastDragClient = { x: event.clientX, y: event.clientY }
@@ -654,6 +665,8 @@ export class MoleculeScene {
     const wasDraggingAtom = this.draggingAtom !== null
     const wasDraggingInduced = this.draggingInduced
     const wasBuilderViewSpin = !!wasDraggingInduced && this.builderViewActive
+    const inducedMoved = this.inducedDragMoved
+    this.inducedDragMoved = false
     this.cancelInducedLiveTimer()
     this.cancelCloudFade()
     if (wasDraggingAtom || wasDraggingInduced) {
@@ -671,7 +684,7 @@ export class MoleculeScene {
     if (wasDraggingInduced) {
       if (wasBuilderViewSpin) {
         this.commitBuilderViewDrag()
-      } else {
+      } else if (inducedMoved) {
         // Final bake with full-opacity clouds (draggingInduced already cleared).
         this.commitInducedDrag(wasDraggingInduced)
       }
@@ -1041,13 +1054,26 @@ export class MoleculeScene {
 
     const fcByIndex = formalCharges(resolved)
 
+    // Ions in ball-and-stick: cations shrink, anions swell (≈ ionic vs covalent
+    // radii, e.g. Na⁺ ends up smaller than Cl⁻ / O²⁻).
+    const ionScale = new Map<number, number>()
+    for (const bond of resolved.bonds) {
+      if (!bond.ionic || bond.cation === null) continue
+      ionScale.set(bond.cation, 0.6)
+      ionScale.set(bond.cation === bond.a ? bond.b : bond.a, 1.6)
+    }
+
     const atomColorByIndex: number[] = []
+    const atomRadiusByIndex: number[] = []
     for (const atom of resolved.atoms) {
       const info = ELEMENTS[atom.element]
       const isSpace = representation === 'spaceFill'
       const radius = isSpace
         ? (info?.vanDerWaals ?? 1.4) * 0.55 * SCALE
-        : Math.max(0.18, (info?.radius ?? 0.5) * 0.55) * SCALE
+        : Math.max(0.18, (info?.radius ?? 0.5) * 0.55) *
+          SCALE *
+          (ionScale.get(atom.index) ?? 1)
+      atomRadiusByIndex[atom.index] = radius
 
       let color = info?.color ?? 0xcccccc
       if (overlays.enColors) {
@@ -1134,16 +1160,26 @@ export class MoleculeScene {
 
     if (representation !== 'spaceFill') {
       for (const bond of resolved.bonds) {
-        const bondMeshes = this.addBond(
-          posOf(resolved.atoms[bond.a].position),
-          posOf(resolved.atoms[bond.b].position),
-          bond.order,
+        const bondSelected =
           selectable &&
-            selectedSide === side &&
-            state.selectedBond === bond.index,
-          atomColorByIndex[bond.a] ?? 0x7c8a96,
-          atomColorByIndex[bond.b] ?? 0x7c8a96,
-        )
+          selectedSide === side &&
+          state.selectedBond === bond.index
+        const bondMeshes = bond.ionic
+          ? this.addIonicBond(
+              posOf(resolved.atoms[bond.a].position),
+              posOf(resolved.atoms[bond.b].position),
+              atomRadiusByIndex[bond.a] ?? 0.3,
+              atomRadiusByIndex[bond.b] ?? 0.3,
+              bondSelected,
+            )
+          : this.addBond(
+              posOf(resolved.atoms[bond.a].position),
+              posOf(resolved.atoms[bond.b].position),
+              bond.order,
+              bondSelected,
+              atomColorByIndex[bond.a] ?? 0x7c8a96,
+              atomColorByIndex[bond.b] ?? 0x7c8a96,
+            )
         if (this.inducedActive && side) {
           for (const m of bondMeshes) {
             m.userData.inducedSide = side
@@ -1234,7 +1270,13 @@ export class MoleculeScene {
     if (overlays.lonePairs) {
       for (const atom of resolved.atoms) {
         if (atom.lonePairs <= 0) continue
-        this.addLonePairs(atom, resolved, representation, drawPlacement)
+        this.addLonePairs(
+          atom,
+          resolved,
+          representation,
+          drawPlacement,
+          atomRadiusByIndex[atom.index],
+        )
       }
     }
 
@@ -1775,6 +1817,67 @@ export class MoleculeScene {
     }
   }
 
+  /**
+   * Ionic attraction: a row of short gold dashes between the ion surfaces (no
+   * shared-pair stick), plus an invisible thicker cylinder so it stays clickable.
+   */
+  private addIonicBond(
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    radiusA: number,
+    radiusB: number,
+    selected: boolean,
+  ): THREE.Mesh[] {
+    const meshes: THREE.Mesh[] = []
+    const dir = new THREE.Vector3().subVectors(b, a)
+    const len = dir.length()
+    if (len < 1e-6) return meshes
+    dir.normalize()
+    const quat = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      dir,
+    )
+
+    const start = radiusA + 0.06
+    const end = len - radiusB - 0.06
+    const span = end - start
+    const dash = 0.1
+    const gap = 0.075
+    if (span > dash) {
+      const count = Math.max(1, Math.floor((span + gap) / (dash + gap)))
+      const used = count * dash + (count - 1) * gap
+      const first = start + (span - used) / 2 + dash / 2
+      const mat = new THREE.MeshStandardMaterial({
+        color: selected ? 0x2de2c5 : 0xffd166,
+        emissive: selected ? 0x1a7a6d : 0x8a6a1a,
+        emissiveIntensity: 0.35,
+        roughness: 0.7,
+        metalness: 0,
+      })
+      for (let i = 0; i < count; i++) {
+        const mesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.035, 0.035, dash, 10),
+          mat,
+        )
+        mesh.position.copy(a).addScaledVector(dir, first + i * (dash + gap))
+        mesh.quaternion.copy(quat)
+        mesh.renderOrder = 10
+        this.attachTarget.add(mesh)
+        meshes.push(mesh)
+      }
+    }
+
+    const pick = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.12, len, 8),
+      new THREE.MeshBasicMaterial({ visible: false }),
+    )
+    pick.position.copy(a).addScaledVector(dir, len / 2)
+    pick.quaternion.copy(quat)
+    this.attachTarget.add(pick)
+    meshes.push(pick)
+    return meshes
+  }
+
   private addBond(
     a: THREE.Vector3,
     b: THREE.Vector3,
@@ -1851,12 +1954,16 @@ export class MoleculeScene {
     resolved: ResolvedMolecule,
     representation: Representation,
     placement: WorldPlacement,
+    sphereRadius = 0,
   ) {
     const info = ELEMENTS[atom.element]
-    const baseR =
+    // Enlarged anion spheres would otherwise swallow their lone-pair lobes.
+    const baseR = Math.max(
+      sphereRadius,
       (representation === 'spaceFill'
         ? (info?.vanDerWaals ?? 1.4) * 0.55
-        : Math.max(0.22, (info?.radius ?? 0.5) * 0.85)) * SCALE
+        : Math.max(0.22, (info?.radius ?? 0.5) * 0.85)) * SCALE,
+    )
 
     const center = this.worldVec(atom.position, placement)
     const dirs: THREE.Vector3[] = []

@@ -5,8 +5,10 @@ import {
 } from '../data/elements'
 import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
 import {
+  addBondIonicViolation,
   canAddBondToAtom,
   canReplaceAtom,
+  replaceIonicViolation,
   totalNeededHydrogens,
   type BuilderPaletteTarget,
   type BuilderTool,
@@ -22,6 +24,7 @@ import {
   formatFormalCharge,
 } from '../model/formalCharge'
 import { renderLewisSvg } from './lewisSvg'
+import { hasIonicBond, ionListLabel } from '../model/ionic'
 import type { ResolvedMolecule } from '../model/geometry'
 import {
   formatAngleList,
@@ -84,7 +87,6 @@ export interface ControlHandlers {
 
 const MODE_LABELS: Record<LabMode, string> = {
   geometry: 'Geometry',
-  bonds: 'Bonds',
   polarity: 'Polarity',
   induced: 'Intermolecular Force Visualizer',
   builder: 'Molecule Builder',
@@ -106,7 +108,7 @@ const IMF_TYPE_EXPLAIN: Record<string, { title: string; body: string }> = {
   },
   'Temporary attraction': {
     title: 'Temporary attraction',
-    body: 'Even nonpolar molecules have fleeting uneven electron clouds. Those temporary dipoles can attract each other (London dispersion)—usually the weakest IMF here.',
+    body: 'Even nonpolar molecules have fleeting uneven electron clouds. Those temporary dipoles can attract each other (London dispersion), usually the weakest IMF here.',
   },
 }
 
@@ -161,14 +163,14 @@ const OVERLAY_META: { key: keyof OverlayState; label: string; modes: LabMode[] }
   [
     { key: 'bondAngles', label: 'Bond angles', modes: ['geometry', 'builder'] },
     {
+      key: 'bondLengths',
+      label: 'Bond lengths',
+      modes: ['geometry', 'builder'],
+    },
+    {
       key: 'lonePairs',
       label: 'Lone pairs',
       modes: ['geometry', 'polarity', 'induced', 'builder'],
-    },
-    {
-      key: 'bondLengths',
-      label: 'Bond lengths',
-      modes: ['bonds', 'builder'],
     },
     {
       key: 'enColors',
@@ -287,12 +289,16 @@ function moleculeDropdown(
 }
 
 /**
- * Fixed-width X / Y / Z angle chips. Each chip has a set width in monospace
- * characters, so the line keeps its layout as the degrees change.
+ * Fixed-width X / Y / Z angle chips, each with a small dial filled to the
+ * angle. The degree text has a set monospace width so the row never shifts.
  */
 export function orientReadoutHtml(orient: MoleculeOrientation): string {
-  const chip = (axis: string, deg: number) =>
-    `<span class="orient-chip">${axis} ${Math.round(deg) % 360}°</span>`
+  const chip = (axis: string, deg: number) => {
+    const d = ((Math.round(deg) % 360) + 360) % 360
+    return `<span class="orient-chip orient-chip-${axis.toLowerCase()}" style="--deg: ${d}" title="${axis} rotation ${d}°">
+      <span class="orient-dial" aria-hidden="true">${axis}</span><span class="orient-deg">${d}°</span>
+    </span>`
+  }
   return chip('X', orient.x) + chip('Y', orient.y) + chip('Z', orient.z)
 }
 
@@ -314,6 +320,18 @@ function distinctBondLengthLines(resolved: ResolvedMolecule): string[] {
   return lines
 }
 
+const IONIC_IMF_TITLE =
+  'Ionic compounds aren’t molecules; the IMF Visualizer compares molecular substances.'
+
+/** Overall charge as the sum of atom formal charges ("Neutral", "1+", "2−"). */
+function netChargeHtml(resolved: ResolvedMolecule): string {
+  if (!resolved.atoms.length) return '—'
+  const net = formalCharges(resolved).reduce((sum, fc) => sum + fc, 0)
+  if (net === 0) return 'Neutral'
+  const cls = net > 0 ? 'fc-pos' : 'fc-neg'
+  return `<span class="${cls}">${Math.abs(net)}${net > 0 ? '+' : '−'}</span>`
+}
+
 function hybridizationForSteric(steric: number): string | null {
   const hybridMap: Record<number, string> = {
     2: 'sp',
@@ -326,21 +344,21 @@ function hybridizationForSteric(steric: number): string | null {
 }
 
 function orientCard(
-  title: string,
   which: 'A' | 'B',
+  formula: string,
   orient: MoleculeOrientation,
 ): string {
   const id = which === 'A' ? 'orient-a-readout' : 'orient-b-readout'
   return `
     <div class="orient-card">
       <div class="orient-card-head">
-        <h3>${title}</h3>
+        <h3 title="Molecule ${which}"><span class="orient-badge" aria-hidden="true">${which}</span><span class="orient-formula">${formula}</span></h3>
         <div class="orient-readout" id="${id}">${orientReadoutHtml(orient)}</div>
       </div>
-      <div class="orient-actions">
-        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="flip" title="Flip 180° around the vertical axis">Flip 180°</button>
-        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="snap" title="Snap X, Y, Z to the nearest 90°">Snap 90°</button>
-        <button type="button" class="tool-btn" data-orient-which="${which}" data-orient-action="reset" title="Reset orientation to 0°">Reset</button>
+      <div class="orient-actions" role="group" aria-label="Molecule ${which} orientation">
+        <button type="button" class="orient-seg-btn" data-orient-which="${which}" data-orient-action="flip" title="Flip 180° around the vertical axis">Flip 180°</button>
+        <button type="button" class="orient-seg-btn" data-orient-which="${which}" data-orient-action="snap" title="Snap X, Y, Z to the nearest 90°">Snap 90°</button>
+        <button type="button" class="orient-seg-btn" data-orient-which="${which}" data-orient-action="reset" title="Reset orientation to 0°">Reset</button>
       </div>
     </div>`
 }
@@ -349,6 +367,8 @@ function orientCard(
 let paletteSearchQuery = ''
 /** Remembers whether the full periodic table dropdown is expanded. */
 let periodicTableOpen = false
+/** Remembers whether the builder's View & Overlays section is expanded. */
+let builderViewOpen = false
 
 /** Alternate spellings / nicknames → canonical lowercase name tokens. */
 const NAME_ALIASES: Record<string, string[]> = {
@@ -948,6 +968,19 @@ export function bindControls(
       if (which && action) handlers.onOrientAction(which, action)
       return
     }
+    const viewToggle = target.closest<HTMLButtonElement>('[data-toggle-builder-view]')
+    if (viewToggle) {
+      e.preventDefault()
+      builderViewOpen = !builderViewOpen
+      const block = viewToggle.closest<HTMLElement>('.collapsible-block')
+      if (block) {
+        block.classList.toggle('is-open', builderViewOpen)
+        viewToggle.setAttribute('aria-expanded', String(builderViewOpen))
+        const body = block.querySelector<HTMLElement>('.collapsible-body')
+        if (body) body.hidden = !builderViewOpen
+      }
+      return
+    }
     const ptToggle = target.closest<HTMLButtonElement>('[data-toggle-pt]')
     if (ptToggle) {
       e.preventDefault()
@@ -1020,10 +1053,16 @@ export function bindControls(
         'Drag to rotate · Scroll to zoom · Click an atom to select · Click empty space to deselect'
     }
 
-    const showGeometry = state.mode === 'geometry' || builder
-    const showBonds = state.mode === 'bonds' || builder
-    const showPolarity =
-      state.mode === 'polarity' || state.mode === 'induced' || builder
+    // Visualizer focus only presets overlays; the Inspector always shows every fact.
+    const showGeometry = visualizer || builder
+    const showBonds = visualizer || builder
+    const showPolarity = visualizer || induced || builder
+    const polarityExplain = visualizer
+      ? def.notes ||
+        (resolved.atoms.length >= 2 ? polarity.verdict : '')
+      : builder && polarity.isIonic
+        ? polarity.verdict
+        : ''
 
     const selectedSource =
       state.selectedSide === 'B' && resolvedB
@@ -1076,15 +1115,19 @@ export function bindControls(
     const canUndo = state.builderPast.length > 0
     const canRedo = state.builderFuture.length > 0
     const canLoad = state.builder.atoms.length > 0
+    const builderIonic = hasIonicBond(state.builder.atoms, state.builder.bonds)
+    const canLoadImf = canLoad && !builderIonic
     const imfLoadLabelA = moleculeFormula(state.inducedMoleculeAId, customOptA)
     const imfLoadLabelB = moleculeFormula(state.moleculeBId, customOptB)
 
     // In the visualizer, keep every overlay visible; focus only checks the relevant ones.
-    const overlaysHtml = OVERLAY_META.filter((o) =>
+    const shownOverlays = OVERLAY_META.filter((o) =>
       visualizer
         ? o.modes.some((m) => VISUALIZER_MODES.includes(m))
         : o.modes.includes(state.mode),
     )
+    const builderOverlaysOn = shownOverlays.filter((o) => state.overlays[o.key]).length
+    const overlaysHtml = shownOverlays
       .map(
         (o) => `
               <label class="toggle">
@@ -1122,12 +1165,21 @@ export function bindControls(
         hasSelection &&
         selectedAtom !== null &&
         canReplaceAtom(state.builder, selectedIdx, activePaletteEl)
+      const addTitle = canAdd
+        ? `Add ${state.builder.paletteElement}`
+        : (addBondIonicViolation(
+            state.builder,
+            addParent,
+            state.builder.paletteElement,
+            state.builder.bondOrder,
+          ) ?? `No room on ${centralAtom?.element ?? 'the center'} for another bond of this order`)
       const replaceTitle = !hasSelection
         ? 'Select an atom to replace'
         : selectedAtom?.element === activePaletteEl
           ? `Selected atom is already ${activePaletteEl}`
           : !canReplace
-            ? `Cannot replace with ${activePaletteEl} — too many bonds for that element`
+            ? (replaceIonicViolation(state.builder, selectedIdx, activePaletteEl) ??
+              `Cannot replace with ${activePaletteEl} — too many bonds for that element`)
             : `Change selected ${selectedAtom?.element ?? 'atom'} to ${activePaletteEl}`
       const bondFromReady = state.builder.tool === 'bond' && hasSelection
       left.innerHTML = `
@@ -1146,7 +1198,7 @@ export function bindControls(
           }</p>
           ${paletteHtml(activePaletteEl)}
           <div class="builder-add-row ${hasCentral ? 'has-bonds' : ''}">
-            <button type="button" class="primary-btn" data-builder-add-sub ${canAdd ? '' : 'disabled'}>
+            <button type="button" class="primary-btn" data-builder-add-sub title="${addTitle}" ${canAdd ? '' : 'disabled'}>
               + Add ${state.builder.paletteElement}
             </button>
             ${
@@ -1277,32 +1329,54 @@ export function bindControls(
               Visualizer
             </button>
             <button type="button" class="tool-btn builder-study-imf" data-builder-load-induced="A"
-              title="Load your build as Molecule A in the IMF Visualizer (currently ${imfLoadLabelA})"
-              ${canLoad ? '' : 'disabled'}>
-              <span class="builder-study-imf-action">IMF · Load as A</span>
-              <span class="builder-study-imf-slot">now ${imfLoadLabelA}</span>
+              title="${builderIonic ? IONIC_IMF_TITLE : `Load your build as Molecule A in the IMF Visualizer (currently ${imfLoadLabelA})`}"
+              ${canLoadImf ? '' : 'disabled'}>
+              <span class="builder-study-imf-badge" aria-hidden="true">A</span>
+              <span class="builder-study-imf-text">
+                <span class="builder-study-imf-action">IMF · Load as A</span>
+                <span class="builder-study-imf-slot"><span class="builder-study-imf-now">now</span> ${imfLoadLabelA}</span>
+              </span>
             </button>
             <button type="button" class="tool-btn builder-study-imf" data-builder-load-induced="B"
-              title="Load your build as Molecule B in the IMF Visualizer (currently ${imfLoadLabelB})"
-              ${canLoad ? '' : 'disabled'}>
-              <span class="builder-study-imf-action">IMF · Load as B</span>
-              <span class="builder-study-imf-slot">now ${imfLoadLabelB}</span>
+              title="${builderIonic ? IONIC_IMF_TITLE : `Load your build as Molecule B in the IMF Visualizer (currently ${imfLoadLabelB})`}"
+              ${canLoadImf ? '' : 'disabled'}>
+              <span class="builder-study-imf-badge" aria-hidden="true">B</span>
+              <span class="builder-study-imf-text">
+                <span class="builder-study-imf-action">IMF · Load as B</span>
+                <span class="builder-study-imf-slot"><span class="builder-study-imf-now">now</span> ${imfLoadLabelB}</span>
+              </span>
             </button>
           </div>
         </section>
 
-        <section class="control-block">
-          <h2>View &amp; Overlays</h2>
-          <label class="field slider-field cloud-slider-field" style="--cloud: ${cloudOpacity.toFixed(4)}">
-            <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(cloudOpacity * 100)}%</strong></span>
-            <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${cloudOpacity}" aria-label="Electron cloud visibility" />
-            <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
-          </label>
-          ${
-            overlaysHtml
-              ? `<span class="field-label overlay-toggles-label">Overlays</span><div class="toggles">${overlaysHtml}</div>`
-              : ''
-          }
+        <section class="control-block collapsible-block ${builderViewOpen ? 'is-open' : ''}">
+          <h2>
+            <button type="button" class="collapsible-toggle" data-toggle-builder-view
+              aria-expanded="${builderViewOpen}" aria-controls="builder-view-body">
+              <span>View &amp; Overlays</span>
+              <span class="collapsible-summary">
+                <span class="summary-chip ${builderOverlaysOn ? 'is-on' : ''}" title="Overlays on">
+                  <span class="summary-dot" aria-hidden="true"></span>${builderOverlaysOn} on
+                </span>
+                <span class="summary-chip summary-cloud" id="builder-view-cloud-chip" title="Electron cloud" style="--cloud: ${cloudOpacity.toFixed(4)}">
+                  <span class="summary-meter" aria-hidden="true"></span><span id="builder-view-cloud-summary">${Math.round(cloudOpacity * 100)}%</span>
+                </span>
+              </span>
+              <span class="hud-select-caret" aria-hidden="true">▾</span>
+            </button>
+          </h2>
+          <div id="builder-view-body" class="collapsible-body" ${builderViewOpen ? '' : 'hidden'}>
+            <label class="field slider-field cloud-slider-field" style="--cloud: ${cloudOpacity.toFixed(4)}">
+              <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(cloudOpacity * 100)}%</strong></span>
+              <input id="cloud-opacity-slider" type="range" min="0" max="1" step="0.01" value="${cloudOpacity}" aria-label="Electron cloud visibility" />
+              <span class="slider-ends"><span>Hidden</span><span>Visible</span></span>
+            </label>
+            ${
+              overlaysHtml
+                ? `<span class="field-label overlay-toggles-label">Overlays</span><div class="toggles">${overlaysHtml}</div>`
+                : ''
+            }
+          </div>
         </section>
       `
       applyPaletteSearch(paletteSearchQuery, activePaletteEl)
@@ -1341,9 +1415,10 @@ export function bindControls(
           <input id="separation-slider" type="range" min="2.5" max="10" step="0.1" value="${state.separation}" aria-label="Molecule separation" />
           <span class="slider-ends"><span>Close</span><span>Far</span></span>
         </label>
+        <span class="field-label orient-grid-label">Rotation</span>
         <div class="orient-grid">
-          ${orientCard('Molecule A', 'A', state.orientationA)}
-          ${orientCard('Molecule B', 'B', state.orientationB)}
+          ${orientCard('A', imfLoadLabelA, state.orientationA)}
+          ${orientCard('B', imfLoadLabelB, state.orientationB)}
         </div>
         <p class="help">Drag a molecule in 3D to rotate (Shift-drag to roll).</p>
       </section>
@@ -1387,17 +1462,6 @@ export function bindControls(
     }
 
     const molBDef = resolvedB?.def ?? null
-    const inducedFacts =
-      induced && interaction && molBDef
-        ? `
-          <div><dt>Pair</dt><dd>${def.formula} + ${molBDef.formula}</dd></div>
-          <div><dt>Strength</dt><dd id="inspect-strength"><span class="strength-${interaction.strengthLabel.toLowerCase()}">${interaction.strengthLabel}</span> · <span id="inspect-strength-pct">${Math.round(interaction.strength * 100)}%</span></dd></div>
-          <div><dt>Type</dt><dd id="inspect-type">${interaction.interactionType}</dd></div>
-          <div><dt>A · ${def.formula}</dt><dd id="inspect-mol-a" class="${interaction.basePolarA ? 'polar-yes' : 'polar-no'}">${interaction.basePolarA ? 'Polar' : 'Nonpolar'}</dd></div>
-          <div><dt>B · ${molBDef.formula}</dt><dd id="inspect-mol-b" class="${interaction.basePolarB ? 'polar-yes' : 'polar-no'}">${interaction.basePolarB ? 'Polar' : 'Nonpolar'}</dd></div>
-        `
-        : ''
-
     const imfExplain = interaction
       ? imfTypeExplanation(interaction.interactionType)
       : null
@@ -1406,17 +1470,29 @@ export function bindControls(
           .map((hb) => `${hb.distance.toFixed(1)} Å`)
           .join(', ')
       : ''
-    const imfTypeCallout =
-      induced && interaction && imfExplain
+    const inducedFacts =
+      induced && interaction && molBDef && imfExplain
         ? `
-      <div id="inspect-imf-type" class="imf-callout${interaction.interactionType === 'Hydrogen bonding' ? ' imf-callout-hbond' : ''}" data-imf-type="${interaction.interactionType}">
-        <strong class="imf-callout-title" id="inspect-imf-title">${
-          interaction.interactionType === 'Hydrogen bonding' && hbondDistLabel
-            ? `Hydrogen bonding (<span id="inspect-hbond-dist">${hbondDistLabel}</span>)`
-            : imfExplain.title
-        }</strong>
-        <p id="inspect-imf-body">${imfExplain.body}</p>
-      </div>`
+          <div class="imf-pair-row" role="group" aria-label="Molecule pair">
+            <div class="imf-pair-chip ${interaction.basePolarA ? 'polar-yes' : 'polar-no'}">
+              <span class="imf-pair-side">A</span>
+              <span class="imf-pair-formula">${def.formula}</span>
+              <span class="imf-pair-polarity" id="inspect-mol-a">${interaction.basePolarA ? 'Polar' : 'Nonpolar'}</span>
+            </div>
+            <span class="imf-pair-plus" aria-hidden="true">+</span>
+            <div class="imf-pair-chip ${interaction.basePolarB ? 'polar-yes' : 'polar-no'}">
+              <span class="imf-pair-side">B</span>
+              <span class="imf-pair-formula">${molBDef.formula}</span>
+              <span class="imf-pair-polarity" id="inspect-mol-b">${interaction.basePolarB ? 'Polar' : 'Nonpolar'}</span>
+            </div>
+          </div>
+          <div><dt>Strength</dt><dd id="inspect-strength"><span class="strength-${interaction.strengthLabel.toLowerCase()}">${interaction.strengthLabel}</span> · <span id="inspect-strength-pct">${Math.round(interaction.strength * 100)}%</span></dd></div>
+          <div class="facts-polarity"><dt>Type</dt><dd id="inspect-type">${interaction.interactionType}</dd><div class="polarity-explain"><span class="imf-hbond-dist" id="inspect-hbond-dist">${
+            hbondDistLabel
+              ? `${interaction.hydrogenBonds.length > 1 ? 'Distances' : 'Distance'}: ${hbondDistLabel}`
+              : ''
+          }</span><span id="inspect-imf-body">${imfExplain.body}</span></div></div>
+        `
         : ''
 
     const focusHybrid = focusVsepr
@@ -1458,6 +1534,25 @@ export function bindControls(
               ? `
             <div><dt>Atoms</dt><dd>${state.builder.atoms.length}</dd></div>
             <div><dt>Bonds</dt><dd>${state.builder.bonds.length}</dd></div>
+            <div><dt>Charge</dt><dd>${netChargeHtml(resolved)}</dd></div>
+            ${
+              resolved.bonds.length
+                ? `<div><dt>Bonding</dt><dd>${
+                    polarity.isIonic
+                      ? resolved.bonds.every((b) => b.ionic)
+                        ? 'Ionic'
+                        : 'Ionic + covalent'
+                      : 'Covalent'
+                  }</dd></div>`
+                : ''
+            }
+            ${
+              polarity.isIonic
+                ? `<div><dt>Ions</dt><dd class="ion-list">${
+                    ionListLabel(resolved.atoms, resolved.bonds, formalCharges(resolved)) ?? '—'
+                  }</dd></div>`
+                : ''
+            }
           `
               : `
             <div><dt>Electron geometry</dt><dd>${focusVsepr?.electronGeometry ?? def.electronGeometry}</dd></div>
@@ -1493,13 +1588,19 @@ export function bindControls(
                 ? ''
                 : `<div><dt>Largest ΔEN</dt><dd>${polarity.maxDeltaEN.toFixed(2)}</dd></div>`
             }
-            <div><dt>Polarity</dt><dd class="${polarity.isPolar ? 'polar-yes' : 'polar-no'}">${
+            <div class="${polarityExplain ? 'facts-polarity' : ''}"><dt>Polarity</dt><dd class="${polarity.isIonic ? 'polar-ionic' : polarity.isPolar ? 'polar-yes' : 'polar-no'}">${
               resolved.atoms.length < 2
                 ? '—'
-                : polarity.isPolar
-                  ? 'Polar'
-                  : 'Nonpolar'
-            }</dd></div>
+                : polarity.isIonic
+                  ? 'Ionic'
+                  : polarity.isPolar
+                    ? 'Polar'
+                    : 'Nonpolar'
+            }</dd>${
+              polarityExplain
+                ? `<p class="polarity-explain">${polarityExplain}</p>`
+                : ''
+            }</div>
           `
               : ''
           }
@@ -1540,16 +1641,6 @@ export function bindControls(
           </div>`
             : ''
         }
-        ${
-          induced || builder
-            ? ''
-            : def.notes
-              ? `<p class="verdict">${def.notes}</p>`
-              : showPolarity && resolved.atoms.length >= 2
-                ? `<p class="verdict">${polarity.verdict}</p>`
-                : ''
-        }
-        ${imfTypeCallout}
       </section>
     `
   }

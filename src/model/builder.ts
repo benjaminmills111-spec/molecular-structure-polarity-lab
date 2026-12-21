@@ -1,6 +1,7 @@
 import { ELEMENTS, defaultBondLength } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
 import { valenceElectrons } from './formalCharge'
+import { bondRole, ionicCation, ionicCompoundFormula, ionicViolation } from './ionic'
 import {
   distance,
   midpoint,
@@ -70,10 +71,10 @@ export function createEmptyBuilder(): BuilderState {
   }
 }
 
+/** Covalent bonds on the active center (ionic attractions are not VSEPR domains). */
 export function centralBondCount(builder: BuilderState): number {
   if (!builder.atoms.length) return 0
-  const c = builder.centralAtom
-  return builder.bonds.filter((b) => b.a === c || b.b === c).length
+  return covalentBondCount(builder, builder.centralAtom)
 }
 
 export function builderStericCount(builder: BuilderState): number {
@@ -127,7 +128,9 @@ export function builderToDef(builder: BuilderState): MoleculeDef {
   return {
     id: 'custom',
     name: 'Custom molecule',
-    formula: formulaFromAtoms(builder.atoms),
+    formula:
+      ionicCompoundFormula(builder.atoms, builder.bonds) ??
+      formulaFromAtoms(builder.atoms),
     category: 'Builder',
     electronGeometry: '—',
     molecularGeometry: builder.atoms.length ? 'Custom' : 'Empty',
@@ -166,11 +169,14 @@ export function resolveBuilder(
 
   const bonds: ResolvedBond[] = builder.bonds.map((bond, index) => {
     const length = distance(positions[bond.a], positions[bond.b])
+    const cation = ionicCation(builder.atoms, builder.bonds, bond)
     return {
       index,
       a: bond.a,
       b: bond.b,
       order: bond.order,
+      ionic: cation !== null,
+      cation,
       length,
       midpoint: midpoint(positions[bond.a], positions[bond.b]),
     }
@@ -223,6 +229,51 @@ function atomBondOrderSum(builder: BuilderState, index: number): number {
   return sum
 }
 
+/**
+ * Bond orders that use up atom `index`'s valence: covalent orders plus
+ * electrons it gives away as a cation. Electrons an anion gains do not count
+ * (they sit in its lone pairs instead).
+ */
+function octetLoad(builder: BuilderState, index: number): number {
+  let sum = 0
+  for (const b of builder.bonds) {
+    if (b.a !== index && b.b !== index) continue
+    if (bondRole(builder.atoms, builder.bonds, b, index) === 'anion') continue
+    sum += b.order
+  }
+  return sum
+}
+
+/**
+ * Electron pairs atom `index` uses in `bonds`: every bond order except the
+ * electrons it hands over as a cation (NH₄⁺'s lost electron is not a pair).
+ */
+function pairLoad(atoms: { element: string }[], bonds: BuilderBond[], index: number): number {
+  let sum = 0
+  for (const b of bonds) {
+    if (b.a !== index && b.b !== index) continue
+    if (bondRole(atoms, bonds, b, index) === 'cation') continue
+    sum += b.order
+  }
+  return sum
+}
+
+/** Whether atom `index` would hold more electron pairs than its element allows. */
+function exceedsPairs(atoms: { element: string }[], bonds: BuilderBond[], index: number): boolean {
+  return pairLoad(atoms, bonds, index) > maxElectronPairs(atoms[index].element)
+}
+
+/** Bonded neighbors of atom `index`, ignoring ionic attractions. */
+function covalentBondCount(builder: BuilderState, index: number): number {
+  let count = 0
+  for (const b of builder.bonds) {
+    if (b.a !== index && b.b !== index) continue
+    if (bondRole(builder.atoms, builder.bonds, b, index) !== 'covalent') continue
+    count++
+  }
+  return count
+}
+
 /** Number of bonded neighbors touching atom `index`. */
 function atomBondCount(builder: BuilderState, index: number): number {
   let count = 0
@@ -248,15 +299,30 @@ export function maxLonePairsForAtom(
 ): number {
   const atom = builder.atoms[index]
   if (!atom) return 0
-  const byOctet = Math.max(
-    0,
-    maxElectronPairs(atom.element) - atomBondOrderSum(builder, index),
-  )
+  let covalentOrders = 0
+  for (const b of builder.bonds) {
+    if (b.a !== index && b.b !== index) continue
+    if (bondRole(builder.atoms, builder.bonds, b, index) === 'covalent') covalentOrders += b.order
+  }
+  // Ionic bonds hold no shared pairs: a cation's lost electrons are gone and an
+  // anion's gained ones sit in its lone pairs.
+  const byOctet = Math.max(0, maxElectronPairs(atom.element) - covalentOrders)
   const bySteric =
     index === builder.centralAtom
       ? Math.max(0, MAX_STERIC_NUMBER - atomBondCount(builder, index))
       : MAX_CENTRAL_LONE_PAIRS
-  return Math.min(MAX_CENTRAL_LONE_PAIRS, byOctet, bySteric)
+  // A cation has handed its valence electrons over, so it keeps only what is left.
+  const isCation = builder.bonds.some(
+    (b) =>
+      (b.a === index || b.b === index) &&
+      bondRole(builder.atoms, builder.bonds, b, index) === 'cation',
+  )
+  const V = valenceElectrons(atom.element)
+  const byCation =
+    isCation && V !== null
+      ? Math.max(0, Math.floor((V - octetLoad(builder, index)) / 2))
+      : MAX_CENTRAL_LONE_PAIRS
+  return Math.min(MAX_CENTRAL_LONE_PAIRS, byOctet, bySteric, byCation)
 }
 
 /** Whether a bond of `order` to a new `element` substituent is allowed on the active center. */
@@ -281,7 +347,25 @@ export function canAddBondToAtom(
   if (!atom) return false
   if (order > maxElectronPairs(element)) return false
   if (atomBondCount(builder, parent) >= MAX_STERIC_NUMBER) return false
-  return atomBondOrderSum(builder, parent) + order <= maxElectronPairs(atom.element)
+  const atoms = [...builder.atoms, { element, position: [0, 0, 0] as Vec3, lonePairs: 0 }]
+  const bonds = [...builder.bonds, { a: parent, b: builder.atoms.length, order }]
+  if (exceedsPairs(atoms, bonds, parent)) return false
+  return addBondIonicViolation(builder, parent, element, order) === null
+}
+
+/** Ion-rule reason a new `element` substituent of `order` on `parent` is refused, or null. */
+export function addBondIonicViolation(
+  builder: BuilderState,
+  parent: number,
+  element: string,
+  order: 1 | 2 | 3,
+): string | null {
+  const n = builder.atoms.length
+  return ionicViolation(
+    [...builder.atoms, { element }],
+    [...builder.bonds, { a: parent, b: n, order }],
+    [parent, n],
+  )
 }
 
 /** Strict valence check without stripping hydrogens. */
@@ -306,9 +390,9 @@ function canBondAtomsRaw(
   }
   if (atomBondCount(builder, a) >= MAX_STERIC_NUMBER) return false
   if (atomBondCount(builder, b) >= MAX_STERIC_NUMBER) return false
-  if (atomBondOrderSum(builder, a) + order > maxElectronPairs(atomA.element)) return false
-  if (atomBondOrderSum(builder, b) + order > maxElectronPairs(atomB.element)) return false
-  return true
+  const bonds = [...builder.bonds, { a, b, order }]
+  if (exceedsPairs(builder.atoms, bonds, a) || exceedsPairs(builder.atoms, bonds, b)) return false
+  return ionicViolation(builder.atoms, bonds, [a, b]) === null
 }
 
 /**
@@ -337,8 +421,9 @@ function prepareBondEndpoints(
     let i = which === 'a' ? ia : ib
     while (
       i < state.atoms.length &&
-      (atomBondOrderSum(state, i) + order > maxElectronPairs(state.atoms[i].element) ||
-        atomBondCount(state, i) >= MAX_STERIC_NUMBER)
+      (exceedsPairs(state.atoms, [...state.bonds, { a: ia, b: ib, order }], i) ||
+        atomBondCount(state, i) >= MAX_STERIC_NUMBER ||
+        ionicViolation(state.atoms, [...state.bonds, { a: ia, b: ib, order }], [i]) !== null)
     ) {
       const hBond = state.bonds.find((bond) => {
         if (bond.a !== i && bond.b !== i) return false
@@ -425,11 +510,18 @@ export function bondRejectReason(
     return `${elB} can’t form a ${orderWord} bond.`
   }
 
+  const ionReason = ionicViolation(
+    builder.atoms,
+    [...builder.bonds, { a, b, order }],
+    [a, b],
+  )
+  if (ionReason) return ionReason
+
   const blocked = (index: number, el: string): string | null => {
     if (atomBondCount(builder, index) >= MAX_STERIC_NUMBER) {
       return `${el} already has the maximum number of attachments.`
     }
-    if (atomBondOrderSum(builder, index) + order > maxElectronPairs(el)) {
+    if (exceedsPairs(builder.atoms, [...builder.bonds, { a, b, order }], index)) {
       return `${el} has no open valence for a ${orderWord} bond.`
     }
     return null
@@ -726,12 +818,21 @@ export function defaultLonePairsForAtom(
 ): number {
   const atom = builder.atoms[index]
   if (!atom) return 0
-  if (atom.element === 'H' || atom.element === 'He') return 0
+  if (atom.element === 'H') {
+    // Hydride (NaH, CaH₂): the transferred electron pairs with H's own.
+    const isHydride = builder.bonds.some(
+      (b) =>
+        (b.a === index || b.b === index) &&
+        bondRole(builder.atoms, builder.bonds, b, index) === 'anion',
+    )
+    return isHydride ? Math.min(1, maxLonePairsForAtom(builder, index)) : 0
+  }
+  if (atom.element === 'He') return 0
   const info = ELEMENTS[atom.element]
   const V = valenceElectrons(atom.element)
   if (V === null || !info) return 0
 
-  const bondSum = atomBondOrderSum(builder, index)
+  const bondSum = octetLoad(builder, index)
   const valenceLp = Math.max(0, Math.floor((V - bondSum) / 2))
   let raw = valenceLp
   // Freshly placed B/Al: show a full octet until bonds are added (BF₃ stays 0 LP).
@@ -820,10 +921,25 @@ export function canReplaceAtom(
   const bonds = atomBondCount(builder, index)
   const orderSum = atomBondOrderSum(builder, index)
   if (bonds > MAX_STERIC_NUMBER) return false
-  if (orderSum > maxElectronPairs(element)) return false
+  const replaced = builder.atoms.map((a, i) => (i === index ? { ...a, element } : a))
+  if (exceedsPairs(replaced, builder.bonds, index)) return false
   // Period-1 atoms (H/He) can have at most one single bond
   if (ELEMENTS[element]?.period === 1 && (bonds > 1 || orderSum > 1)) return false
-  return true
+  return replaceIonicViolation(builder, index, element) === null
+}
+
+/** Ion-rule reason replacing atom `index` with `element` is refused, or null. */
+export function replaceIonicViolation(
+  builder: BuilderState,
+  index: number,
+  element: string,
+): string | null {
+  // Swapping elements can turn bonds ionic (or back), so recheck this atom and its neighbors.
+  const atoms = builder.atoms.map((a, i) => (i === index ? { ...a, element } : a))
+  const neighbors = builder.bonds
+    .filter((b) => b.a === index || b.b === index)
+    .map((b) => (b.a === index ? b.b : b.a))
+  return ionicViolation(atoms, builder.bonds, [index, ...neighbors])
 }
 
 /** Change an existing atom's element; keeps position and bonds. */
@@ -1174,18 +1290,16 @@ export function setBondOrder(
 ): BuilderState {
   const target = builder.bonds[bondIndex]
   if (!target || target.order === order) return builder
-  const delta = order - target.order
-  if (delta > 0) {
-    for (const idx of [target.a, target.b]) {
-      const atom = builder.atoms[idx]
-      if (!atom) continue
-      if (atomBondOrderSum(builder, idx) + delta > maxElectronPairs(atom.element)) {
-        return builder
-      }
-    }
-  }
   const bonds = builder.bonds.map((b, i) =>
     i === bondIndex ? { ...b, order } : b,
   )
+  if (order > target.order) {
+    for (const idx of [target.a, target.b]) {
+      if (builder.atoms[idx] && exceedsPairs(builder.atoms, bonds, idx)) return builder
+    }
+  }
+  if (ionicViolation(builder.atoms, bonds, [target.a, target.b]) !== null) {
+    return builder
+  }
   return syncAutoLonePairs({ ...builder, bonds })
 }

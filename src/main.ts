@@ -33,6 +33,7 @@ import {
 } from './model/interaction'
 import { computePolarity, partialCharges } from './model/polarity'
 import { composeOrientation } from './model/orientation'
+import { hasIonicBond } from './model/ionic'
 import {
   DEFAULT_ORIENTATION,
   cloudOpacityForState,
@@ -57,22 +58,17 @@ import {
   syncViewportLegend,
 } from './ui/controls'
 
-const ALL_MODES: LabMode[] = [
-  'geometry',
-  'bonds',
-  'polarity',
-  'induced',
-  'builder',
-]
+const ALL_MODES: LabMode[] = ['geometry', 'polarity', 'induced', 'builder']
 
 function parseParams(): Pick<LabState, 'moleculeId' | 'mode' | 'embed'> {
   const params = new URLSearchParams(window.location.search)
   const rawId = params.get('molecule') ?? 'h2o'
   // Custom only exists after a builder load in this session
   const moleculeId = rawId === 'custom' ? 'h2o' : getMolecule(rawId).id
-  // Legacy ?mode=explore → Geometry focus
+  // Legacy ?mode=explore / ?mode=bonds → Geometry focus
   const rawMode = params.get('mode') ?? 'geometry'
-  const modeParam = rawMode === 'explore' ? 'geometry' : rawMode
+  const modeParam =
+    rawMode === 'explore' || rawMode === 'bonds' ? 'geometry' : rawMode
   const mode: LabMode = ALL_MODES.includes(modeParam as LabMode)
     ? (modeParam as LabMode)
     : 'geometry'
@@ -365,6 +361,10 @@ function patchSliderReadouts() {
   if (cloud) {
     cloud.textContent = `${Math.round(cloudVal * 100)}%`
   }
+  const cloudSummary = document.querySelector('#builder-view-cloud-summary')
+  if (cloudSummary) cloudSummary.textContent = `${Math.round(cloudVal * 100)}%`
+  const cloudChip = document.querySelector<HTMLElement>('#builder-view-cloud-chip')
+  if (cloudChip) cloudChip.style.setProperty('--cloud', cloudVal.toFixed(4))
   const cloudField = document.querySelector(
     '.cloud-slider-field',
   ) as HTMLElement | null
@@ -418,25 +418,16 @@ function patchInteractionInspector(
   }
   setText('inspect-type', ix.interactionType)
   setText('inspect-summary', ix.summary)
-  const imfBox = document.querySelector<HTMLElement>('#inspect-imf-type')
-  if (imfBox) {
-    const explain = imfTypeExplanation(ix.interactionType)
-    const isHbond = ix.interactionType === 'Hydrogen bonding'
-    const distLabel = ix.hydrogenBonds.length
-      ? ix.hydrogenBonds.map((hb) => `${hb.distance.toFixed(1)} Å`).join(', ')
-      : ''
-    imfBox.dataset.imfType = ix.interactionType
-    imfBox.classList.toggle('imf-callout-hbond', isHbond)
-    const titleEl = document.querySelector('#inspect-imf-title')
-    if (titleEl) {
-      if (isHbond && distLabel) {
-        titleEl.innerHTML = `Hydrogen bonding (<span id="inspect-hbond-dist">${distLabel}</span>)`
-      } else {
-        titleEl.textContent = explain.title
-      }
-    }
-    setText('inspect-imf-body', explain.body)
-  }
+  const distLabel = ix.hydrogenBonds.length
+    ? ix.hydrogenBonds.map((hb) => `${hb.distance.toFixed(1)} Å`).join(', ')
+    : ''
+  setText(
+    'inspect-hbond-dist',
+    distLabel
+      ? `${ix.hydrogenBonds.length > 1 ? 'Distances' : 'Distance'}: ${distLabel}`
+      : '',
+  )
+  setText('inspect-imf-body', imfTypeExplanation(ix.interactionType).body)
   const tip = document.querySelector('.inspector .notes')
   if (tip) tip.textContent = ix.tip
 }
@@ -840,6 +831,7 @@ const refreshUi = bindControls(app, {
   },
   onBuilderLoadInduced(side) {
     if (!state.builder.atoms.length) return
+    if (hasIonicBond(state.builder.atoms, state.builder.bonds)) return
     const custom = builderToStudyDef(state.builder)
     if (side === 'A') {
       state = {
