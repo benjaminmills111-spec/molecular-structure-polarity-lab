@@ -361,9 +361,9 @@ function patchSliderReadouts() {
   if (cloud) {
     cloud.textContent = `${Math.round(cloudVal * 100)}%`
   }
-  const cloudSummary = document.querySelector('#builder-view-cloud-summary')
+  const cloudSummary = document.querySelector('#view-cloud-summary')
   if (cloudSummary) cloudSummary.textContent = `${Math.round(cloudVal * 100)}%`
-  const cloudChip = document.querySelector<HTMLElement>('#builder-view-cloud-chip')
+  const cloudChip = document.querySelector<HTMLElement>('#view-cloud-chip')
   if (cloudChip) cloudChip.style.setProperty('--cloud', cloudVal.toFixed(4))
   const cloudField = document.querySelector(
     '.cloud-slider-field',

@@ -945,16 +945,21 @@ select {
 }
 
 .orient-card {
-  background: linear-gradient(180deg, #172a34 0%, #12212a 100%);
-  border: 1px solid #24404e;
+  background: linear-gradient(180deg, #1b323e 0%, #152731 100%);
+  border: 1px solid #2f5566;
   border-radius: 12px;
   padding: 8px 8px 8px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 2px 8px rgba(0, 0, 0, 0.25);
   transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
 .orient-card:hover {
-  border-color: color-mix(in srgb, var(--accent) 45%, #24404e);
-  box-shadow: 0 0 12px rgba(25, 199, 171, 0.1);
+  border-color: color-mix(in srgb, var(--accent) 50%, #2f5566);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 0 12px rgba(25, 199, 171, 0.12);
 }
 
 .slider-field.compact {

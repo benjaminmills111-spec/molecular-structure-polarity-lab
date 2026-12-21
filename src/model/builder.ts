@@ -84,25 +84,52 @@ export function builderStericCount(builder: BuilderState): number {
   return centralBondCount(builder) + center.lonePairs
 }
 
-export function formulaFromAtoms(atoms: BuilderAtom[]): string {
+/**
+ * Conventional molecular formula:
+ * - carbon compounds in Hill order (CH₄, CH₂Cl₂, CO₂, CCl₄);
+ * - otherwise by increasing electronegativity (SiF₄, SF₆, PCl₅, NCl₃, Cl₂O);
+ * - H first when it is acidic, i.e. bonded to group 16/17 (H₂O, HCl, H₂SO₄),
+ *   else right after the least electronegative element (NH₃, SiH₄, NH₂Cl).
+ */
+export function formulaFromAtoms(atoms: BuilderAtom[], bonds: BuilderBond[] = []): string {
   if (!atoms.length) return '—'
   const counts = new Map<string, number>()
   for (const a of atoms) {
     counts.set(a.element, (counts.get(a.element) ?? 0) + 1)
   }
-  const keys = [...counts.keys()].sort((a, b) => {
-    if (a === 'C') return -1
-    if (b === 'C') return 1
-    if (a === 'H') return -1
-    if (b === 'H') return 1
-    return a.localeCompare(b)
-  })
-  return keys
+  const en = (el: string) => ELEMENTS[el]?.en ?? 0
+  let keys: string[]
+  if (counts.has('C')) {
+    const rank = (el: string) => (el === 'C' ? 0 : el === 'H' ? 1 : 2)
+    keys = [...counts.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+  } else {
+    keys = [...counts.keys()]
+      .filter((el) => el !== 'H')
+      .sort((a, b) => en(a) - en(b) || a.localeCompare(b))
+    if (counts.has('H')) {
+      const acidic = bonds.some((b) => {
+        const ea = atoms[b.a]?.element
+        const eb = atoms[b.b]?.element
+        const partner = ea === 'H' ? eb : eb === 'H' ? ea : undefined
+        const group = partner ? ELEMENTS[partner]?.group : undefined
+        return group === 16 || group === 17
+      })
+      keys.splice(acidic ? 0 : Math.min(1, keys.length), 0, 'H')
+    }
+  }
+  const formula = keys
     .map((el) => {
       const n = counts.get(el)!
       return n === 1 ? el : `${el}${sub(n)}`
     })
     .join('')
+  return CONVENTIONAL_FORMULAS[formula] ?? formula
+}
+
+/** Inorganic carbon compounds students know by a non-Hill formula. */
+const CONVENTIONAL_FORMULAS: Record<string, string> = {
+  CHN: 'HCN',
+  'CH₂O₃': 'H₂CO₃',
 }
 
 function sub(n: number): string {
@@ -130,7 +157,7 @@ export function builderToDef(builder: BuilderState): MoleculeDef {
     name: 'Custom molecule',
     formula:
       ionicCompoundFormula(builder.atoms, builder.bonds) ??
-      formulaFromAtoms(builder.atoms),
+      formulaFromAtoms(builder.atoms, builder.bonds),
     category: 'Builder',
     electronGeometry: '—',
     molecularGeometry: builder.atoms.length ? 'Custom' : 'Empty',

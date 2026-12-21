@@ -332,6 +332,40 @@ function netChargeHtml(resolved: ResolvedMolecule): string {
   return `<span class="${cls}">${Math.abs(net)}${net > 0 ? '+' : '−'}</span>`
 }
 
+/**
+ * Polarity explanation for a Builder molecule in the Visualizer (its `notes`
+ * describe the VSEPR snap, not polarity), naming the most polar bond and the
+ * shape when it has a single center.
+ */
+function customPolarityExplain(
+  def: MoleculeDef,
+  resolved: ResolvedMolecule,
+  polarity: PolarityResult,
+): string {
+  if (polarity.isIonic || !resolved.bonds.length) return polarity.verdict
+  const formula = def.formula
+  if (polarity.maxDeltaEN < 0.05) {
+    return `Every bond in ${formula} joins atoms of equal electronegativity, so electrons are shared equally — nonpolar.`
+  }
+  let top = polarity.bondDipoles[0]
+  for (const d of polarity.bondDipoles) if (d.deltaEN > top.deltaEN) top = d
+  const el = (i: number) => resolved.atoms[i]?.element ?? '?'
+  const ends = [el(top.positiveAtom), el(top.negativeAtom)]
+  if (ends[0] === 'H') ends.reverse()
+  const order = resolved.bonds[top.bondIndex]?.order ?? 1
+  const bond = `${top.deltaEN < 0.5 ? 'slightly ' : ''}polar ${ends.join(order === 3 ? '≡' : order === 2 ? '=' : '–')}`
+  const hub = def.centralAtom
+  const singleCenter = resolved.bonds.every((b) => b.a === hub || b.b === hub)
+  const geo = def.molecularGeometry
+  const shape =
+    singleCenter && geo && !['Custom', 'Empty', '—'].includes(geo)
+      ? `${geo.toLowerCase()} shape`
+      : 'shape'
+  return polarity.isPolar
+    ? `The ${bond} bonds in ${formula} don’t cancel in its ${shape}, leaving a net dipole — polar overall.`
+    : `${formula} has ${bond} bonds, but they cancel out in its ${shape}, so it’s nonpolar overall.`
+}
+
 function hybridizationForSteric(steric: number): string | null {
   const hybridMap: Record<number, string> = {
     2: 'sp',
@@ -369,6 +403,34 @@ let paletteSearchQuery = ''
 let periodicTableOpen = false
 /** Remembers whether the builder's View & Overlays section is expanded. */
 let builderViewOpen = false
+/** Remembers whether the IMF Visualizer's View section is expanded. */
+let inducedViewOpen = true
+
+/** Collapsible section header with "n on" / cloud % summary chips. */
+function collapsibleViewHeader(
+  which: 'builder' | 'induced',
+  title: string,
+  open: boolean,
+  overlaysOn: number,
+  cloudOpacity: number,
+): string {
+  return `
+          <h2>
+            <button type="button" class="collapsible-toggle" data-toggle-view="${which}"
+              aria-expanded="${open}" aria-controls="${which}-view-body">
+              <span>${title}</span>
+              <span class="collapsible-summary">
+                <span class="summary-chip ${overlaysOn ? 'is-on' : ''}" title="Overlays on">
+                  <span class="summary-dot" aria-hidden="true"></span>${overlaysOn} on
+                </span>
+                <span class="summary-chip summary-cloud" id="view-cloud-chip" title="Electron cloud" style="--cloud: ${cloudOpacity.toFixed(4)}">
+                  <span class="summary-meter" aria-hidden="true"></span><span id="view-cloud-summary">${Math.round(cloudOpacity * 100)}%</span>
+                </span>
+              </span>
+              <span class="hud-select-caret" aria-hidden="true">▾</span>
+            </button>
+          </h2>`
+}
 
 /** Alternate spellings / nicknames → canonical lowercase name tokens. */
 const NAME_ALIASES: Record<string, string[]> = {
@@ -968,16 +1030,19 @@ export function bindControls(
       if (which && action) handlers.onOrientAction(which, action)
       return
     }
-    const viewToggle = target.closest<HTMLButtonElement>('[data-toggle-builder-view]')
+    const viewToggle = target.closest<HTMLButtonElement>('[data-toggle-view]')
     if (viewToggle) {
       e.preventDefault()
-      builderViewOpen = !builderViewOpen
+      const open =
+        viewToggle.dataset.toggleView === 'induced'
+          ? (inducedViewOpen = !inducedViewOpen)
+          : (builderViewOpen = !builderViewOpen)
       const block = viewToggle.closest<HTMLElement>('.collapsible-block')
       if (block) {
-        block.classList.toggle('is-open', builderViewOpen)
-        viewToggle.setAttribute('aria-expanded', String(builderViewOpen))
+        block.classList.toggle('is-open', open)
+        viewToggle.setAttribute('aria-expanded', String(open))
         const body = block.querySelector<HTMLElement>('.collapsible-body')
-        if (body) body.hidden = !builderViewOpen
+        if (body) body.hidden = !open
       }
       return
     }
@@ -1058,8 +1123,9 @@ export function bindControls(
     const showBonds = visualizer || builder
     const showPolarity = visualizer || induced || builder
     const polarityExplain = visualizer
-      ? def.notes ||
-        (resolved.atoms.length >= 2 ? polarity.verdict : '')
+      ? def.id === 'custom'
+        ? customPolarityExplain(def, resolved, polarity)
+        : def.notes || (resolved.atoms.length >= 2 ? polarity.verdict : '')
       : builder && polarity.isIonic
         ? polarity.verdict
         : ''
@@ -1126,7 +1192,7 @@ export function bindControls(
         ? o.modes.some((m) => VISUALIZER_MODES.includes(m))
         : o.modes.includes(state.mode),
     )
-    const builderOverlaysOn = shownOverlays.filter((o) => state.overlays[o.key]).length
+    const overlaysOn = shownOverlays.filter((o) => state.overlays[o.key]).length
     const overlaysHtml = shownOverlays
       .map(
         (o) => `
@@ -1350,21 +1416,7 @@ export function bindControls(
         </section>
 
         <section class="control-block collapsible-block ${builderViewOpen ? 'is-open' : ''}">
-          <h2>
-            <button type="button" class="collapsible-toggle" data-toggle-builder-view
-              aria-expanded="${builderViewOpen}" aria-controls="builder-view-body">
-              <span>View &amp; Overlays</span>
-              <span class="collapsible-summary">
-                <span class="summary-chip ${builderOverlaysOn ? 'is-on' : ''}" title="Overlays on">
-                  <span class="summary-dot" aria-hidden="true"></span>${builderOverlaysOn} on
-                </span>
-                <span class="summary-chip summary-cloud" id="builder-view-cloud-chip" title="Electron cloud" style="--cloud: ${cloudOpacity.toFixed(4)}">
-                  <span class="summary-meter" aria-hidden="true"></span><span id="builder-view-cloud-summary">${Math.round(cloudOpacity * 100)}%</span>
-                </span>
-              </span>
-              <span class="hud-select-caret" aria-hidden="true">▾</span>
-            </button>
-          </h2>
+          ${collapsibleViewHeader('builder', 'View &amp; Overlays', builderViewOpen, overlaysOn, cloudOpacity)}
           <div id="builder-view-body" class="collapsible-body" ${builderViewOpen ? '' : 'hidden'}>
             <label class="field slider-field cloud-slider-field" style="--cloud: ${cloudOpacity.toFixed(4)}">
               <span class="field-label">Electron cloud = <strong id="cloud-opacity-readout">${Math.round(cloudOpacity * 100)}%</strong></span>
@@ -1426,8 +1478,13 @@ export function bindControls(
           : ''
       }
 
-      <section class="control-block">
-        <h2>View</h2>
+      <section class="control-block ${induced ? `collapsible-block ${inducedViewOpen ? 'is-open' : ''}` : ''}">
+        ${
+          induced
+            ? `${collapsibleViewHeader('induced', 'View', inducedViewOpen, overlaysOn, cloudOpacity)}
+        <div id="induced-view-body" class="collapsible-body" ${inducedViewOpen ? '' : 'hidden'}>`
+            : '<h2>View</h2>'
+        }
         ${
           visualizer
             ? `
@@ -1457,6 +1514,7 @@ export function bindControls(
             ? `<span class="field-label overlay-toggles-label">Overlays</span><div class="toggles">${overlaysHtml}</div>`
             : ''
         }
+        ${induced ? '</div>' : ''}
       </section>
     `
     }
