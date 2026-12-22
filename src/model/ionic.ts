@@ -1,5 +1,5 @@
 import { ELEMENTS } from '../data/elements'
-import { ionChargeOptions } from '../data/ionCharges'
+import { ionChargeOptions, isDimerCharge } from '../data/ionCharges'
 import { formatFormalChargeSuper, valenceElectrons } from './formalCharge'
 
 export interface IonBondLike {
@@ -147,6 +147,27 @@ export function bondRole(
   return cation === index ? 'cation' : 'anion'
 }
 
+/**
+ * Bond order atom `index` spends on its metal–metal partner as a dimer cation
+ * (the Hg–Hg bond of Hg₂²⁺), which does not count against its charge; else 0.
+ */
+export function dimerBondOrder(
+  atoms: IonAtomLike[],
+  bonds: IonBondLike[],
+  index: number,
+  charge: number | undefined = atoms[index]?.ionCharge,
+): number {
+  const el = atoms[index]?.element
+  if (!el || !isDimerCharge(el, charge)) return 0
+  const pair = bonds.find(
+    (b) =>
+      b.order === 1 &&
+      (b.a === index || b.b === index) &&
+      atoms[b.a === index ? b.b : b.a]?.element === el,
+  )
+  return pair ? 1 : 0
+}
+
 /** -onium cations give up exactly one electron (NH₄⁺, H₃O⁺). */
 function isOniumElement(element: string): boolean {
   return oniumBondCount(element) !== null
@@ -178,7 +199,7 @@ export function ionicViolation(
       if (lost > 1) return `This ${el}-centered ion can only lose 1 electron (like NH₄⁺ or H₃O⁺).`
     } else if (lost > 0) {
       const max = cationCharge(atoms[i])
-      if (lost + covalent > max) {
+      if (lost + covalent - dimerBondOrder(atoms, bonds, i) > max) {
         const higher = ionChargeOptions(el).find((c) => c > max)
         return higher !== undefined
           ? `${el}${formatFormalChargeSuper(max)} can only lose ${max} electron${max === 1 ? '' : 's'}. Switch it to ${el}${formatFormalChargeSuper(higher)} to add another.`

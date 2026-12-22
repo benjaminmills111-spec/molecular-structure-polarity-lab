@@ -8,6 +8,12 @@ export type LabMode =
   | 'builder'
 export type Representation = 'ballStick' | 'spaceFill'
 
+/** A builder snapshot plus a short name for the edit that came after it ("add Cl"). */
+export interface BuilderHistoryEntry {
+  builder: BuilderState
+  label: string
+}
+
 export interface OverlayState {
   bondLengths: boolean
   bondAngles: boolean
@@ -61,9 +67,9 @@ export interface LabState {
   selectedBond: number | null
   /** Student-built structure (Molecule Builder mode) */
   builder: BuilderState
-  /** Undo / redo stacks for builder edits */
-  builderPast: BuilderState[]
-  builderFuture: BuilderState[]
+  /** Undo / redo stacks for builder edits; `label` names the edit that follows the snapshot. */
+  builderPast: BuilderHistoryEntry[]
+  builderFuture: BuilderHistoryEntry[]
   /** Custom structure loaded from the builder into the Molecule Visualizer */
   customMolecule: MoleculeDef | null
   /** Custom structure for IMF Molecule A */

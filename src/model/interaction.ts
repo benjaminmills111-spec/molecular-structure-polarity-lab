@@ -1,3 +1,4 @@
+import { ELEMENTS } from '../data/elements'
 import type { Vec3 } from '../data/molecules'
 import type { ResolvedMolecule } from './geometry'
 import { computePolarity, partialCharges, type PolarityResult } from './polarity'
@@ -34,9 +35,11 @@ export interface InteractionResult {
   /** Permanent (unperturbed) polarity of each partner */
   basePolarA: boolean
   basePolarB: boolean
-  /** 0 far apart → 1 strongly interacting */
+  /** 0 far apart → 1 touching; drives the cloud warping */
   strength: number
-  /** Plain-language strength for the inspector */
+  /** 0 → 1 estimated attraction: the forces present (size, dipoles, H-bonds) scaled by distance */
+  attraction: number
+  /** Plain-language attraction for the inspector */
   strengthLabel: 'None' | 'Weak' | 'Moderate' | 'Strong'
   /** Teaching label for the kind of intermolecular effect */
   interactionType: string
@@ -229,13 +232,15 @@ export function computeInteraction(
     placement: WorldPlacement,
     polarizability = 1,
   ): Vec3[] => {
-    // Teaching amplitude: obvious pear lean, still short of cartoon stretch
+    // Teaching amplitude: obvious pear lean, still short of cartoon stretch.
+    // `polarizability` is this molecule's own, so a big cloud (Cl₂, SF₆) leans
+    // more than a small one (H₂) under the same neighbor.
     const maxWarp = 1.05 * strengthCurve * polarizability
     return targetWorld.map((pos) => {
       let [fx, fy, fz] = fieldAt(pos, neighborWorld, neighborCharges)
       let flen = Math.hypot(fx, fy, fz)
 
-      // Neutral neighbors: temporary attraction — density leans toward closest atom
+      // Neutral neighbors: London dispersion — density leans toward closest atom
       if (flen < 1e-5 && strengthCurve > 0.03) {
         let bx = 0
         let by = 0
@@ -274,14 +279,14 @@ export function computeInteraction(
     })
   }
 
-  const indA = induceCharges(worldA, worldB, baseB)
-  const indB = induceCharges(worldB, worldA, baseA)
+  const polarA = cloudPolarizability(molA)
+  const polarB = cloudPolarizability(molB)
+
+  const indA = induceCharges(worldA, worldB, baseB).map((q) => q * polarA)
+  const indB = induceCharges(worldB, worldA, baseA).map((q) => q * polarB)
 
   const chargesA = baseA.map((q, i) => q + indA[i])
   const chargesB = baseB.map((q, i) => q + indB[i])
-
-  const polarA = 1.35
-  const polarB = 1.35
 
   // Warp from post-induction charges so neutrals can polarize back
   const cloudShiftA = cloudWarpsLocal(
@@ -308,7 +313,7 @@ export function computeInteraction(
     worldA,
     worldB,
     baseB,
-    strengthCurve,
+    strengthCurve * polarA,
   )
   const polarityB = inducePolarity(
     molB,
@@ -317,7 +322,7 @@ export function computeInteraction(
     worldB,
     worldA,
     baseA,
-    strengthCurve,
+    strengthCurve * polarB,
   )
 
   const meanWarp = (shifts: Vec3[]) => {
@@ -328,16 +333,18 @@ export function computeInteraction(
   const warpA = meanWarp(cloudShiftA)
   const warpB = meanWarp(cloudShiftB)
 
+  const hydrogenBonds = detectHydrogenBonds(molA, worldA, molB, worldB)
+
+  const attractionK =
+    contactAttraction(molA, molB, basePolA, basePolB, hydrogenBonds.length > 0) * strengthCurve
   const strengthLabel: InteractionResult['strengthLabel'] =
-    strengthCurve < 0.08
+    attractionK < ATTRACTION_NONE
       ? 'None'
-      : strengthCurve < 0.28
+      : attractionK < ATTRACTION_MODERATE
         ? 'Weak'
-        : strengthCurve < 0.55
+        : attractionK < ATTRACTION_STRONG
           ? 'Moderate'
           : 'Strong'
-
-  const hydrogenBonds = detectHydrogenBonds(molA, worldA, molB, worldB)
 
   let interactionType: string
   if (hydrogenBonds.length > 0) {
@@ -347,7 +354,7 @@ export function computeInteraction(
   } else if (basePolA.isPolar || basePolB.isPolar) {
     interactionType = 'Induced dipole'
   } else {
-    interactionType = 'Temporary attraction'
+    interactionType = 'London dispersion'
   }
 
   let summary: string
@@ -372,6 +379,7 @@ export function computeInteraction(
     basePolarA: basePolA.isPolar,
     basePolarB: basePolB.isPolar,
     strength: strengthCurve,
+    attraction: Math.min(1, attractionK / ATTRACTION_FULL),
     strengthLabel,
     interactionType,
     warpA,
@@ -381,6 +389,86 @@ export function computeInteraction(
     summary,
     tip,
   }
+}
+
+/*
+ * Pair attraction at contact, in rough boiling-point kelvin so like pairs rank
+ * as the real substances do: H₂ ≈ 27, CH₄ ≈ 72, Cl₂ ≈ 150, HCl ≈ 200,
+ * NH₃ ≈ 260, H₂O ≈ 350.
+ */
+const DISPERSION_K = 18
+const DIPOLE_K = 42
+const INDUCTION_K = 3.5
+const HBOND_K = 140
+const ATTRACTION_NONE = 20
+const ATTRACTION_MODERATE = 120
+const ATTRACTION_STRONG = 250
+const ATTRACTION_FULL = 450
+
+/**
+ * Gas-phase dipole moments (debye) for the built-in molecules. The app's own
+ * net-dipole number is a teaching scale, and it ranks NH₃ below HCl, so the
+ * attraction estimate uses the measured values instead.
+ */
+const DIPOLE_DEBYE: Record<string, number> = {
+  h2: 0,
+  cl2: 0,
+  o2: 0,
+  co2: 0,
+  becl2: 0,
+  bf3: 0,
+  ch4: 0,
+  pcl5: 0,
+  sf6: 0,
+  hcl: 1.08,
+  hf: 1.82,
+  nh3: 1.47,
+  h2o: 1.85,
+  ch3cl: 1.87,
+}
+
+/** Dipole used for attraction, in debye. Custom builds scale the teaching dipole onto that range. */
+function dipoleDebye(mol: ResolvedMolecule, pol: PolarityResult): number {
+  if (!pol.isPolar) return 0
+  const known = DIPOLE_DEBYE[mol.def.id]
+  if (known !== undefined) return known
+  return pol.netMagnitude * 1.7
+}
+
+function electronCount(mol: ResolvedMolecule): number {
+  return mol.atoms.reduce((n, a) => n + (ELEMENTS[a.element]?.atomicNumber ?? 0), 0)
+}
+
+/**
+ * How readily this molecule's cloud distorts, relative to H₂O (10 electrons = 1).
+ * Grows slowly with electron count: H₂ ≈ 0.6, Cl₂ ≈ 1.4, SF₆ ≈ 1.8.
+ */
+function cloudPolarizability(mol: ResolvedMolecule): number {
+  const n = Math.max(1, electronCount(mol))
+  return Math.min(1.9, Math.max(0.55, (n / 10) ** 0.35))
+}
+
+/**
+ * London dispersion grows with electron count (polarizability); dipole–dipole
+ * with both net dipoles; induction when only one partner is polar; plus a
+ * hydrogen-bond bonus when one forms.
+ */
+function contactAttraction(
+  molA: ResolvedMolecule,
+  molB: ResolvedMolecule,
+  polA: PolarityResult,
+  polB: PolarityResult,
+  hydrogenBonded: boolean,
+): number {
+  const nA = electronCount(molA)
+  const nB = electronCount(molB)
+  const muA = dipoleDebye(molA, polA)
+  const muB = dipoleDebye(molB, polB)
+  let k = DISPERSION_K * (nA * nB) ** 0.3
+  if (muA > 0 && muB > 0) k += DIPOLE_K * muA * muB
+  else k += INDUCTION_K * (muA ** 2 * nB ** 0.6 + muB ** 2 * nA ** 0.6)
+  if (hydrogenBonded) k += HBOND_K
+  return k
 }
 
 const HBOND_ELEMENTS = new Set(['N', 'O', 'F'])

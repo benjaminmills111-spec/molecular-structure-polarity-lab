@@ -1,3 +1,4 @@
+import { ELEMENTS } from '../data/elements'
 import type { ResolvedMolecule } from '../model/geometry'
 import { formatFormalCharge, loneMetalValenceDots } from '../model/formalCharge'
 import { ionFragments, type IonFragment } from '../model/ionic'
@@ -916,11 +917,13 @@ function layoutSpecies(
 /**
  * Renders a crisp, dark-HUD 2D Lewis structure SVG for any ResolvedMolecule.
  * Pass `formalChargeByIndex` (atom.index → FC) to show nonzero superscripts.
+ * `interactive` makes each atom a focusable button carrying `data-lewis-atom`.
  */
 export function renderLewisSvg(
   resolved: ResolvedMolecule,
   selectedAtomIndex: number | null = null,
   formalChargeByIndex: number[] | null = null,
+  interactive = false,
 ): string {
   const { atoms, bonds, def } = resolved
   if (atoms.length === 0) {
@@ -1055,15 +1058,29 @@ export function renderLewisSvg(
     const p = pos.get(atom.index)
     if (!p) continue
     const isSel = selectedAtomIndex !== null && atom.index === selectedAtomIndex
+    const parts: string[] = []
+    if (interactive) {
+      parts.push(
+        `<circle class="lewis-atom-hover" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="16" />`,
+      )
+    }
     if (isSel) {
-      atomLabels.push(
+      parts.push(
         `<circle class="lewis-atom-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="14.5" />`,
       )
     }
-    atomLabels.push(
+    parts.push(
       `<circle class="lewis-atom-bg${isSel ? ' is-selected' : ''}" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="12.5" />`,
       `<text class="lewis-atom${isSel ? ' is-selected' : ''}" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${escapeXml(atom.element)}</text>`,
     )
+    if (interactive) {
+      const name = ELEMENTS[atom.element]?.name ?? atom.element
+      atomLabels.push(
+        `<g class="lewis-atom-hit" data-lewis-atom="${atom.index}" tabindex="0" role="button" aria-pressed="${isSel}" aria-label="${escapeXml(name)} atom ${atom.index + 1}">${parts.join('')}</g>`,
+      )
+    } else {
+      atomLabels.push(...parts)
+    }
     const fc = formalChargeByIndex?.[atom.index] ?? 0
     // A bracketed monatomic anion carries its charge on the bracket instead.
     const fi = fragmentOf.get(atom.index)
@@ -1112,7 +1129,7 @@ export function renderLewisSvg(
 
   const isScrollable = svgW > W || svgH > H
   return `
-    <svg class="lewis-svg${isScrollable ? ' is-scrollable' : ''}"${isScrollable ? ` width="${svgW}" height="${svgH}" style="width:${svgW}px;height:${svgH}px"` : ''} viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="2D Lewis structure of ${escapeXml(def.formula)}">
+    <svg class="lewis-svg${isScrollable ? ' is-scrollable' : ''}${interactive ? ' is-interactive' : ''}"${isScrollable ? ` width="${svgW}" height="${svgH}" style="width:${svgW}px;height:${svgH}px"` : ''} viewBox="0 0 ${svgW} ${svgH}" role="${interactive ? 'group' : 'img'}" aria-label="2D Lewis structure of ${escapeXml(def.formula)}">
       <g class="lewis-bonds">${bondLines.join('')}</g>
       <g class="lewis-dots">${lpDots.join('')}</g>
       <g class="lewis-atoms">${atomLabels.join('')}</g>

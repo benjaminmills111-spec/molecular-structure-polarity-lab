@@ -7,6 +7,7 @@ import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
 import {
   defaultIonCharge,
   ionChargeOptions,
+  isDimerCharge,
   isMultivalent,
   romanNumeral,
 } from '../data/ionCharges'
@@ -120,9 +121,9 @@ const IMF_TYPE_EXPLAIN: Record<string, { title: string; body: string }> = {
     title: 'Induced dipole',
     body: 'A polar molecule’s charge cloud can temporarily push electrons in a nearby nonpolar molecule, creating a short-lived dipole that the two then attract.',
   },
-  'Temporary attraction': {
-    title: 'Temporary attraction',
-    body: 'Even nonpolar molecules have fleeting uneven electron clouds. Those temporary dipoles can attract each other (London dispersion), usually the weakest IMF here.',
+  'London dispersion': {
+    title: 'London dispersion',
+    body: 'Even nonpolar molecules have fleeting uneven electron clouds. Those temporary dipoles attract each other, usually the weakest IMF here.',
   },
 }
 
@@ -133,6 +134,29 @@ export function imfTypeExplanation(type: string): { title: string; body: string 
       body: 'Intermolecular forces between these molecules depend on polarity, shape, and how close they are.',
     }
   )
+}
+
+const IMF_STRENGTH_TITLE =
+  'Estimated attraction: London dispersion grows with the number of electrons, dipole–dipole with each molecule’s dipole moment, hydrogen bonds add the most, and all of it weakens with distance.'
+
+const IMF_METER_CELLS = 20
+
+/** Inspector Strength row: level pill, percent, and a thin tick bar. */
+export function imfStrengthHtml(ix: Pick<InteractionResult, 'strengthLabel' | 'attraction'>): string {
+  const pct = Math.round(ix.attraction * 100)
+  const lit = Math.round(ix.attraction * IMF_METER_CELLS)
+  const cells = Array.from(
+    { length: IMF_METER_CELLS },
+    (_, i) => `<i${i < lit ? ' class="on"' : ''}></i>`,
+  ).join('')
+  return `<dt>Strength</dt><dd class="imf-strength-value"><span class="imf-level strength-${ix.strengthLabel.toLowerCase()}">${ix.strengthLabel}</span><span class="imf-pct">${pct}<small>%</small></span></dd><div class="imf-meter strength-${ix.strengthLabel.toLowerCase()}" role="meter" aria-label="Attraction strength" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">${cells}</div>`
+}
+
+/** Inspector Type value: the main IMF plus a note that London dispersion is always present. */
+export function imfTypeHtml(type: string): string {
+  const main = `<span class="imf-type-main">${type}</span>`
+  if (type === 'London dispersion') return main
+  return `${main}<span class="imf-type-ldf" title="London dispersion forces act between all molecules">+ London dispersion</span>`
 }
 
 /** Viewport corner legend for EN coloring and/or electron cloud. */
@@ -207,7 +231,7 @@ const TOOL_META: { id: BuilderTool; label: string; hint: string }[] = [
   {
     id: 'substituent',
     label: 'Add substituent',
-    hint: 'Use the left panel to add substituents, or click an atom in 3D to set it as the central atom',
+    hint: 'Use the left panel to add substituents, or click an atom in 3D or the Lewis structure to set it as the central atom',
   },
   {
     id: 'bond',
@@ -351,6 +375,24 @@ function netChargeHtml(resolved: ResolvedMolecule): string {
  * "Fe³⁺ needs 1 more Cl⁻, or switch to Fe²⁺." Empty when neutral.
  */
 function balanceHint(resolved: ResolvedMolecule): string {
+  const unpaired = resolved.atoms.find(
+    (a) =>
+      isDimerCharge(a.element, a.ionCharge) &&
+      resolved.bonds.some((b) => b.ionic && b.cation === a.index) &&
+      !resolved.bonds.some(
+        (b) =>
+          !b.ionic &&
+          (b.a === a.index || b.b === a.index) &&
+          resolved.atoms.find((o) => o.index === (b.a === a.index ? b.b : b.a))?.element ===
+            a.element,
+      ),
+  )
+  if (unpaired) {
+    const ion = ionLabel(unpaired.element, unpaired.ionCharge)
+    return `${ion} only exists paired as ${unpaired.element}₂${formatFormalChargeSuper(
+      2 * unpaired.ionCharge!,
+    )}: bond it to another ${ion}.`
+  }
   const charges = formalCharges(resolved)
   const net = charges.reduce((sum, fc) => sum + fc, 0)
   if (net === 0) return ''
@@ -624,7 +666,11 @@ function ionChargeChipsHtml(
     .map(
       (c) => `<button type="button" class="ion-charge-chip ${c === active ? 'active' : ''}"
         ${target}="${c}" aria-pressed="${c === active}"
-        title="${name}(${romanNumeral(c)}): ${element} gives away ${c} electron${c === 1 ? '' : 's'}">${ionLabel(element, c)}</button>`,
+        title="${name}(${romanNumeral(c)}): ${element} gives away ${c} electron${c === 1 ? '' : 's'}${
+          isDimerCharge(element, c)
+            ? `; it pairs with another ${ionLabel(element, c)} as ${element}₂${formatFormalChargeSuper(2 * c)}`
+            : ''
+        }">${ionLabel(element, c)}</button>`,
     )
     .join('')
   return `
@@ -992,6 +1038,26 @@ export function bindControls(
   left.addEventListener('click', onBuilderClick)
   right.addEventListener('click', onBuilderClick)
 
+  const lewisAtomIndex = (target: EventTarget | null): number | null => {
+    const hit = (target as Element | null)?.closest?.('[data-lewis-atom]')
+    const raw = hit?.getAttribute('data-lewis-atom')
+    return raw == null ? null : parseInt(raw, 10)
+  }
+  right.addEventListener('click', (e) => {
+    const index = lewisAtomIndex(e.target)
+    if (index !== null) handlers.onSelectAtom('A', index)
+  })
+  right.addEventListener('keydown', (e) => {
+    const ke = e as KeyboardEvent
+    if (ke.key !== 'Enter' && ke.key !== ' ') return
+    const index = lewisAtomIndex(ke.target)
+    if (index === null) return
+    ke.preventDefault()
+    handlers.onSelectAtom('A', index)
+    // The panel re-renders, so put keyboard focus back on the same atom.
+    right.querySelector<SVGGElement>(`[data-lewis-atom="${index}"]`)?.focus()
+  })
+
   function applyPaletteSearch(query: string, selectedSymbol: string) {
     paletteSearchQuery = query
     const resultsEl = left.querySelector('#palette-search-results') as HTMLElement | null
@@ -1268,8 +1334,10 @@ export function bindControls(
           name: state.customMoleculeB.name,
         }
       : null
-    const canUndo = state.builderPast.length > 0
-    const canRedo = state.builderFuture.length > 0
+    const undoLabel = state.builderPast[state.builderPast.length - 1]?.label
+    const redoLabel = state.builderFuture[0]?.label
+    const canUndo = undoLabel !== undefined
+    const canRedo = redoLabel !== undefined
     const canLoad = state.builder.atoms.length > 0
     const builderIonic = hasIonicBond(state.builder.atoms, state.builder.bonds)
     const canLoadImf = canLoad && !builderIonic
@@ -1447,21 +1515,27 @@ export function bindControls(
               View
             </button>
             <div class="builder-tools-2">
-              <button type="button" class="tool-btn builder-icon-btn" data-builder-undo ${canUndo ? '' : 'disabled'}>
+              <button type="button" class="tool-btn builder-icon-btn builder-history-btn" data-builder-undo
+                ${canUndo ? `title="Undo: ${undoLabel}" aria-label="Undo ${undoLabel}"` : 'disabled'}>
                 <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
                   <path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
                     d="M4.5 6.5H10a3 3 0 0 1 0 6H8.5"/>
                   <path fill="currentColor" d="M4.5 3.2 1.8 6.5l2.7 3.3V3.2z"/>
                 </svg>
-                Undo
+                <span class="builder-history-text">Undo${
+                  undoLabel ? `<small>${undoLabel}</small>` : ''
+                }</span>
               </button>
-              <button type="button" class="tool-btn builder-icon-btn" data-builder-redo ${canRedo ? '' : 'disabled'}>
+              <button type="button" class="tool-btn builder-icon-btn builder-history-btn" data-builder-redo
+                ${canRedo ? `title="Redo: ${redoLabel}" aria-label="Redo ${redoLabel}"` : 'disabled'}>
                 <svg class="builder-action-icon" viewBox="0 0 16 16" aria-hidden="true">
                   <path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
                     d="M11.5 6.5H6a3 3 0 0 0 0 6h1.5"/>
                   <path fill="currentColor" d="M11.5 3.2 14.2 6.5l-2.7 3.3V3.2z"/>
                 </svg>
-                Redo
+                <span class="builder-history-text">Redo${
+                  redoLabel ? `<small>${redoLabel}</small>` : ''
+                }</span>
               </button>
             </div>
             <div class="builder-tools-2">
@@ -1670,8 +1744,8 @@ export function bindControls(
               <span class="imf-pair-polarity" id="inspect-mol-b">${interaction.basePolarB ? 'Polar' : 'Nonpolar'}</span>
             </div>
           </div>
-          <div><dt>Strength</dt><dd id="inspect-strength"><span class="strength-${interaction.strengthLabel.toLowerCase()}">${interaction.strengthLabel}</span> · <span id="inspect-strength-pct">${Math.round(interaction.strength * 100)}%</span></dd></div>
-          <div class="facts-polarity"><dt>Type</dt><dd id="inspect-type">${interaction.interactionType}</dd><div class="polarity-explain"><span class="imf-hbond-dist" id="inspect-hbond-dist">${
+          <div class="imf-strength" id="inspect-strength" title="${IMF_STRENGTH_TITLE}">${imfStrengthHtml(interaction)}</div>
+          <div class="facts-polarity"><dt>Type</dt><dd id="inspect-type" class="imf-type">${imfTypeHtml(interaction.interactionType)}</dd><div class="polarity-explain"><span class="imf-hbond-dist" id="inspect-hbond-dist">${
             hbondDistLabel
               ? `${interaction.hydrogenBonds.length > 1 ? 'Distances' : 'Distance'}: ${hbondDistLabel}`
               : ''
@@ -1688,6 +1762,10 @@ export function bindControls(
         : `${focusAtom.element} (central)`
       : 'central'
 
+    const oldLewisCard = right.querySelector('.lewis-card')
+    const lewisScroll = oldLewisCard
+      ? { left: oldLewisCard.scrollLeft, top: oldLewisCard.scrollTop }
+      : null
     right.innerHTML = `
       ${
         !induced
@@ -1699,6 +1777,7 @@ export function bindControls(
             resolved,
             state.selectedSide === 'A' ? state.selectedAtom : null,
             formalCharges(resolved),
+            true,
           )}
         </div>
       </section>
@@ -1846,5 +1925,10 @@ export function bindControls(
         }
       </section>
     `
+    const newLewisCard = right.querySelector('.lewis-card')
+    if (newLewisCard && lewisScroll) {
+      newLewisCard.scrollLeft = lewisScroll.left
+      newLewisCard.scrollTop = lewisScroll.top
+    }
   }
 }

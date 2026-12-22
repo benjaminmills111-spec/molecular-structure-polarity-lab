@@ -1,5 +1,5 @@
 import { ELEMENTS } from '../data/elements'
-import { isMultivalent, romanNumeral } from '../data/ionCharges'
+import { isDimerCharge, isMultivalent, romanNumeral } from '../data/ionCharges'
 import { formalCharges } from './formalCharge'
 import { ionFragments, ionicCation, type IonBondLike } from './ionic'
 
@@ -44,6 +44,7 @@ const POLYATOMIC_NAMES: Record<string, string> = {
   'CrO₄|-2': 'chromate',
   'Cr₂O₇|-2': 'dichromate',
   'O₂|-2': 'peroxide',
+  'Hg₂|2': 'mercury(I)',
 }
 
 interface NameAtom {
@@ -55,7 +56,7 @@ interface NameAtom {
 function monatomicName(element: string, charge: number): string | null {
   if (charge > 0) {
     const name = ELEMENTS[element]?.name.toLowerCase()
-    if (!name) return null
+    if (!name || isDimerCharge(element, charge)) return null
     return isMultivalent(element) ? `${name}(${romanNumeral(charge)})` : name
   }
   if (charge < 0) {

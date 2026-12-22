@@ -5,6 +5,7 @@ import { defaultIonCharge, ionChargeOptions } from '../data/ionCharges'
 import { ionicCompoundName } from './ionNames'
 import {
   bondRole,
+  dimerBondOrder,
   ionicCation,
   ionicCompoundFormula,
   ionicViolation,
@@ -1250,6 +1251,7 @@ export function ionChargeChangeReason(
     given += b.order
     anions.push(builder.atoms[b.a === index ? b.b : b.a].element)
   }
+  given -= dimerBondOrder(builder.atoms, builder.bonds, index, charge)
   if (given <= charge) return null
   const counts = new Map<string, number>()
   for (const an of anions) counts.set(an, (counts.get(an) ?? 0) + 1)
@@ -1482,10 +1484,21 @@ export function moveAtom(
  * Remove an atom and any substituents that would become a separate disconnected
  * fragment — the builder always stays one connected species.
  */
+/** An empty Builder that keeps the palette choices (element, ion charges, bond order). */
+function emptyKeepingPalette(builder: BuilderState): BuilderState {
+  return {
+    ...createEmptyBuilder(),
+    autoSelectAdded: builder.autoSelectAdded,
+    paletteElement: builder.paletteElement,
+    paletteIonCharge: builder.paletteIonCharge,
+    bondOrder: builder.bondOrder,
+  }
+}
+
 export function removeAtom(builder: BuilderState, index: number): BuilderState {
   if (index < 0 || index >= builder.atoms.length) return builder
   if (builder.atoms.length <= 1) {
-    return createEmptyBuilder()
+    return emptyKeepingPalette(builder)
   }
 
   // Fragment to keep: walk from the surviving center without crossing `index`.
@@ -1519,7 +1532,7 @@ export function removeAtom(builder: BuilderState, index: number): BuilderState {
     }
   }
 
-  if (keep.size === 0) return createEmptyBuilder()
+  if (keep.size === 0) return emptyKeepingPalette(builder)
 
   const keptOld = [...keep].sort((a, b) => a - b)
   const remap = new Map<number, number>()

@@ -12,6 +12,7 @@ import {
   createEmptyBuilder,
   fillHydrogens,
   ionChargeChangeReason,
+  paletteIonCharge,
   removeAtom,
   replaceAtom,
   resolveBuilder,
@@ -36,7 +37,9 @@ import {
 } from './model/interaction'
 import { computePolarity, partialCharges } from './model/polarity'
 import { composeOrientation } from './model/orientation'
-import { hasIonicBond } from './model/ionic'
+import { hasIonicBond, isIonicBond } from './model/ionic'
+import { formatFormalChargeSuper } from './model/formalCharge'
+import { isMultivalent } from './data/ionCharges'
 import {
   DEFAULT_ORIENTATION,
   cloudOpacityForState,
@@ -56,6 +59,8 @@ import { MoleculeScene, type SceneMolecule } from './scene/MoleculeScene'
 import {
   bindControls,
   imfTypeExplanation,
+  imfStrengthHtml,
+  imfTypeHtml,
   mountShell,
   orientReadoutHtml,
   syncViewportLegend,
@@ -172,16 +177,40 @@ function getEn(element: string, index: number): number {
 function commitBuilder(
   next: BuilderState,
   extras: Partial<LabState> = {},
+  label = 'edit',
 ) {
   state = {
     ...state,
     ...extras,
-    builderPast: [...state.builderPast.slice(-49), cloneBuilder(state.builder)],
+    builderPast: [
+      ...state.builderPast.slice(-49),
+      { builder: cloneBuilder(state.builder), label },
+    ],
     builderFuture: [],
     builder: completeIonicBonds(next),
   }
   render()
 }
+
+/** "Fe³⁺" for a placed metal with a chosen charge, else the element symbol. */
+function atomTag(builder: BuilderState, index: number): string {
+  const atom = builder.atoms[index]
+  if (!atom) return 'atom'
+  return atom.ionCharge === undefined
+    ? atom.element
+    : `${atom.element}${formatFormalChargeSuper(atom.ionCharge)}`
+}
+
+function paletteTag(builder: BuilderState): string {
+  const charge = isMultivalent(builder.paletteElement)
+    ? paletteIonCharge(builder, builder.paletteElement)
+    : undefined
+  return charge === undefined
+    ? builder.paletteElement
+    : `${builder.paletteElement}${formatFormalChargeSuper(charge)}`
+}
+
+const ORDER_NAMES = { 1: 'single', 2: 'double', 3: 'triple' } as const
 
 /** Selection / re-center only — not an undoable edit. */
 function applyBuilder(
@@ -213,25 +242,65 @@ function commitBondOrder(bondIndex: number, order: 1 | 2 | 3): boolean {
     )
     selectedBond = idx >= 0 ? idx : null
   }
-  commitBuilder(next, {
-    selectedAtom: mapAtom(state.selectedAtom),
-    selectedBond,
-  })
+  const bond = prev.bonds[bondIndex]
+  commitBuilder(
+    next,
+    {
+      selectedAtom: mapAtom(state.selectedAtom),
+      selectedBond,
+    },
+    bond
+      ? `make ${prev.atoms[bond.a]?.element}–${prev.atoms[bond.b]?.element} ${ORDER_NAMES[order]}`
+      : 'change bond',
+  )
   return true
+}
+
+/** Why clicking bond `bondIndex` could not change its order. */
+function bondOrderRejectReason(builder: BuilderState, bondIndex: number): string {
+  const bond = builder.bonds[bondIndex]
+  if (!bond) return 'That bond can’t change order.'
+  const a = builder.atoms[bond.a]?.element ?? ''
+  const b = builder.atoms[bond.b]?.element ?? ''
+  if (isIonicBond(builder.atoms, builder.bonds, bond)) {
+    return `The ${a}–${b} bond is ionic, so it stays a single attraction.`
+  }
+  return `The ${a}–${b} bond can’t change order without breaking the atoms’ valence.`
+}
+
+/** Selection to keep after undo / redo, dropped when that atom or bond no longer exists. */
+function keptSelection(builder: BuilderState): Partial<LabState> {
+  const atom =
+    state.selectedSide === 'A' &&
+    state.selectedAtom !== null &&
+    state.selectedAtom < builder.atoms.length
+      ? state.selectedAtom
+      : null
+  const bond =
+    state.selectedBond !== null && state.selectedBond < builder.bonds.length
+      ? state.selectedBond
+      : null
+  return {
+    selectedSide: atom !== null ? 'A' : null,
+    selectedAtom: atom,
+    selectedBond: bond,
+  }
 }
 
 function undoBuilder() {
   const prev = state.builderPast[state.builderPast.length - 1]
   if (!prev) return
   const paletteElement = state.builder.paletteElement
+  const builder = { ...cloneBuilder(prev.builder), paletteElement }
   state = {
     ...state,
     builderPast: state.builderPast.slice(0, -1),
-    builderFuture: [cloneBuilder(state.builder), ...state.builderFuture],
-    builder: { ...cloneBuilder(prev), paletteElement },
-    selectedSide: null,
-    selectedAtom: null,
-    selectedBond: null,
+    builderFuture: [
+      { builder: cloneBuilder(state.builder), label: prev.label },
+      ...state.builderFuture,
+    ],
+    builder,
+    ...keptSelection(builder),
   }
   render()
 }
@@ -240,14 +309,16 @@ function redoBuilder() {
   const next = state.builderFuture[0]
   if (!next) return
   const paletteElement = state.builder.paletteElement
+  const builder = { ...cloneBuilder(next.builder), paletteElement }
   state = {
     ...state,
-    builderPast: [...state.builderPast, cloneBuilder(state.builder)],
+    builderPast: [
+      ...state.builderPast,
+      { builder: cloneBuilder(state.builder), label: next.label },
+    ],
     builderFuture: state.builderFuture.slice(1),
-    builder: { ...cloneBuilder(next), paletteElement },
-    selectedSide: null,
-    selectedAtom: null,
-    selectedBond: null,
+    builder,
+    ...keptSelection(builder),
   }
   render()
 }
@@ -255,11 +326,15 @@ function redoBuilder() {
 function deleteSelectedBuilderAtom() {
   if (!isBuilderMode(state.mode)) return
   if (state.selectedSide !== 'A' || state.selectedAtom === null) return
-  commitBuilder(removeAtom(state.builder, state.selectedAtom), {
-    selectedSide: null,
-    selectedAtom: null,
-    selectedBond: null,
-  })
+  commitBuilder(
+    removeAtom(state.builder, state.selectedAtom),
+    {
+      selectedSide: null,
+      selectedAtom: null,
+      selectedBond: null,
+    },
+    `delete ${atomTag(state.builder, state.selectedAtom)}`,
+  )
 }
 
 function buildScenePack() {
@@ -441,9 +516,10 @@ function patchInteractionInspector(
   }
   const strengthEl = document.querySelector('#inspect-strength')
   if (strengthEl) {
-    strengthEl.innerHTML = `<span class="strength-${ix.strengthLabel.toLowerCase()}">${ix.strengthLabel}</span> · <span id="inspect-strength-pct">${Math.round(ix.strength * 100)}%</span>`
+    strengthEl.innerHTML = imfStrengthHtml(ix)
   }
-  setText('inspect-type', ix.interactionType)
+  const typeEl = document.querySelector('#inspect-type')
+  if (typeEl) typeEl.innerHTML = imfTypeHtml(ix.interactionType)
   setText('inspect-summary', ix.summary)
   const distLabel = ix.hydrogenBonds.length
     ? ix.hydrogenBonds.map((hb) => `${hb.distance.toFixed(1)} Å`).join(', ')
@@ -542,6 +618,7 @@ function syncBuilderPointer() {
             const candidate = (((bond.order - 1 + step) % 3) + 1) as 1 | 2 | 3
             if (commitBondOrder(bondIndex, candidate)) return
           }
+          showViewportToast(bondOrderRejectReason(state.builder, bondIndex))
         }
       : null
   scene.onAtomDragEnd = null
@@ -729,7 +806,13 @@ const refreshUi = bindControls(app, {
       return
     }
     const next = setAtomIonCharge(state.builder, atomIndex, charge)
-    if (next !== state.builder) commitBuilder(next)
+    if (next !== state.builder) {
+      commitBuilder(
+        next,
+        {},
+        `switch to ${state.builder.atoms[atomIndex].element}${formatFormalChargeSuper(charge)}`,
+      )
+    }
   },
   onBuilderSetActiveCenter(atomIndex) {
     applyBuilder(setActiveCenter(state.builder, atomIndex), {
@@ -761,6 +844,7 @@ const refreshUi = bindControls(app, {
           selectedAtom: next.centralAtom,
           selectedBond: null,
         },
+        `place ${paletteTag(state.builder)}`,
       )
       return
     }
@@ -778,11 +862,15 @@ const refreshUi = bindControls(app, {
         { ...next, tool: 'substituent' },
         newIndex,
       )
-      commitBuilder(focused, {
-        selectedSide: 'A',
-        selectedAtom: newIndex,
-        selectedBond: null,
-      })
+      commitBuilder(
+        focused,
+        {
+          selectedSide: 'A',
+          selectedAtom: newIndex,
+          selectedBond: null,
+        },
+        `add ${paletteTag(state.builder)}`,
+      )
       return
     }
     commitBuilder(
@@ -792,6 +880,7 @@ const refreshUi = bindControls(app, {
         selectedAtom: parent,
         selectedBond: null,
       },
+      `add ${paletteTag(state.builder)}`,
     )
   },
   onBuilderBondOrder(order) {
@@ -804,7 +893,8 @@ const refreshUi = bindControls(app, {
   onBuilderFillHydrogens() {
     const next = fillHydrogens(state.builder)
     if (next === state.builder) return
-    commitBuilder(next)
+    const added = next.atoms.length - state.builder.atoms.length
+    commitBuilder(next, {}, added === 1 ? 'add H' : `add ${added} H`)
   },
   onBuilderReplaceSelected() {
     if (!state.builder.atoms.length) return
@@ -822,11 +912,21 @@ const refreshUi = bindControls(app, {
       state.builder.paletteElement,
     )
     if (next === state.builder) return
-    commitBuilder(next, {
-      selectedSide: 'A',
-      selectedAtom: targetIndex,
-      selectedBond: null,
-    })
+    const before = state.builder.atoms[targetIndex]
+    const after = next.atoms[targetIndex]
+    const label =
+      before.element === after.element
+        ? `switch to ${atomTag(next, targetIndex)}`
+        : `replace ${atomTag(state.builder, targetIndex)} with ${atomTag(next, targetIndex)}`
+    commitBuilder(
+      next,
+      {
+        selectedSide: 'A',
+        selectedAtom: targetIndex,
+        selectedBond: null,
+      },
+      label,
+    )
   },
   onBuilderDeleteSelected() {
     deleteSelectedBuilderAtom()
@@ -847,19 +947,20 @@ const refreshUi = bindControls(app, {
         selectedBond: null,
         builderViewOrient: { ...DEFAULT_ORIENTATION },
       },
+      'clear',
     )
   },
   onBuilderSnapBond(bondIndex) {
-    commitBuilder(snapBondToTypical(state.builder, bondIndex))
+    commitBuilder(snapBondToTypical(state.builder, bondIndex), {}, 'snap bond')
   },
   onBuilderSetBondOrder(bondIndex, order) {
     commitBondOrder(bondIndex, order)
   },
   onBuilderSnapVsepr() {
-    commitBuilder(snapToVsepr(state.builder))
+    commitBuilder(snapToVsepr(state.builder), {}, 'snap to VSEPR')
   },
   onBuilderSnapWholeVsepr() {
-    commitBuilder(snapWholeMoleculeToVsepr(state.builder))
+    commitBuilder(snapWholeMoleculeToVsepr(state.builder), {}, 'snap to VSEPR')
   },
   onBuilderUndo() {
     undoBuilder()
@@ -944,6 +1045,7 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
           selectedAtom: Math.min(source, next.atoms.length - 1),
           selectedBond: null,
         },
+        `bond ${state.builder.atoms[from]?.element ?? ''}–${state.builder.atoms[index]?.element ?? ''}`,
       )
       return
     }
@@ -992,20 +1094,11 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
     return
   }
 
-  const def = molecule(
-    side === 'B'
-      ? state.moleculeBId
-      : isInducedMode(state.mode)
-        ? state.inducedMoleculeAId
-        : state.moleculeId,
-    side === 'B' ? 'B' : isInducedMode(state.mode) ? 'A' : undefined,
-  )
-  const bond = def.bonds.findIndex((b) => b.a === index || b.b === index)
   state = {
     ...state,
     selectedSide: side,
     selectedAtom: index,
-    selectedBond: bond >= 0 ? bond : null,
+    selectedBond: null,
   }
   render()
 }

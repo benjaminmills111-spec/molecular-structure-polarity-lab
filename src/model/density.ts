@@ -86,8 +86,9 @@ export function warpLocalOffset(
   const px = polar[0] / pLen
   const py = polar[1] / pLen
   const pz = polar[2] / pLen
-  // 0 far / unpolarized → 1 fully shifted. ~0.9 Å of center shift is "full".
-  const u = Math.min(1, pLen / 0.9)
+  // 0 far / unpolarized → 1 fully shifted. ~0.9 Å is the old full look;
+  // more polarizable clouds can go a little past that.
+  const u = Math.min(1.35, pLen / 0.9)
   const ox = offset[0]
   const oy = offset[1]
   const oz = offset[2]
@@ -95,7 +96,8 @@ export function warpLocalOffset(
   const cosT = (ox * px + oy * py + oz * pz) / r
   // Clear teaching pear: bulge toward pile-up, thin the far side
   const pear = cosT > 0 ? u * 0.52 * cosT * cosT : 0
-  const radialScale = 1 + u * 0.72 * cosT + pear
+  // Keep the far side from collapsing when a large cloud warps past the old cap.
+  const radialScale = Math.max(0.28, 1 + u * 0.72 * cosT + pear)
   // Valence density slides with the field; core (small r) moves less
   const shell = 1 - Math.exp(-(r * r) / (radius * radius * 0.28 + 1e-6))
   const pull = u * radius * 0.55 * (0.18 + 0.82 * shell)
