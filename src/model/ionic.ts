@@ -1,4 +1,5 @@
 import { ELEMENTS } from '../data/elements'
+import { ionChargeOptions } from '../data/ionCharges'
 import { formatFormalChargeSuper, valenceElectrons } from './formalCharge'
 
 export interface IonBondLike {
@@ -9,6 +10,8 @@ export interface IonBondLike {
 
 export interface IonAtomLike {
   element: string
+  /** Chosen cation charge for multivalent metals (Fe²⁺ vs Fe³⁺) */
+  ionCharge?: number
 }
 
 export function isMetal(element: string): boolean {
@@ -109,12 +112,19 @@ export function isIonicBond(
 
 /** Largest common cation charge used to cap electrons a metal can give away. */
 export function maxCationCharge(element: string): number {
+  const options = ionChargeOptions(element)
+  if (options.length) return options[options.length - 1]
   const info = ELEMENTS[element]
   if (!info) return 0
   if (info.group === 1) return 1
   if (info.group === 2) return 2
   if (info.group === 14) return 4
   return 3
+}
+
+/** Cation charge for this atom: the chosen charge, else the element's largest common one. */
+export function cationCharge(atom: IonAtomLike): number {
+  return atom.ionCharge ?? maxCationCharge(atom.element)
 }
 
 /** Largest anion charge (electrons gained to reach an octet, or H⁻), or null for non-main-group. */
@@ -167,9 +177,12 @@ export function ionicViolation(
     if (lost > 0 && isOniumElement(el)) {
       if (lost > 1) return `This ${el}-centered ion can only lose 1 electron (like NH₄⁺ or H₃O⁺).`
     } else if (lost > 0) {
-      const max = maxCationCharge(el)
+      const max = cationCharge(atoms[i])
       if (lost + covalent > max) {
-        return `${el} can only lose ${max} electron${max === 1 ? '' : 's'} (${el}${formatFormalChargeSuper(max)}).`
+        const higher = ionChargeOptions(el).find((c) => c > max)
+        return higher !== undefined
+          ? `${el}${formatFormalChargeSuper(max)} can only lose ${max} electron${max === 1 ? '' : 's'}. Switch it to ${el}${formatFormalChargeSuper(higher)} to add another.`
+          : `${el} can only lose ${max} electron${max === 1 ? '' : 's'} (${el}${formatFormalChargeSuper(max)}).`
       }
     }
     if (gained > 0) {

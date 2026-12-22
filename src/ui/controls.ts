@@ -5,9 +5,17 @@ import {
 } from '../data/elements'
 import { MOLECULE_GROUPS, MOLECULES, type MoleculeDef } from '../data/molecules'
 import {
+  defaultIonCharge,
+  ionChargeOptions,
+  isMultivalent,
+  romanNumeral,
+} from '../data/ionCharges'
+import {
   addBondIonicViolation,
   canAddBondToAtom,
   canReplaceAtom,
+  isRecharge,
+  paletteIonCharge,
   replaceIonicViolation,
   totalNeededHydrogens,
   type BuilderPaletteTarget,
@@ -22,9 +30,11 @@ import {
   formalChargeForAtom,
   formalCharges,
   formatFormalCharge,
+  formatFormalChargeSuper,
 } from '../model/formalCharge'
 import { renderLewisSvg } from './lewisSvg'
 import { hasIonicBond, ionListLabel } from '../model/ionic'
+import { ionicCompoundName } from '../model/ionNames'
 import type { ResolvedMolecule } from '../model/geometry'
 import {
   formatAngleList,
@@ -67,6 +77,10 @@ export interface ControlHandlers {
   onBuilderTool: (tool: BuilderTool) => void
   onBuilderPaletteTarget: (target: BuilderPaletteTarget) => void
   onBuilderElement: (element: string) => void
+  /** Palette charge chip for the selected multivalent metal (Fe²⁺ / Fe³⁺) */
+  onBuilderIonCharge: (charge: number) => void
+  /** Change a placed metal atom's ion charge */
+  onBuilderSetAtomCharge: (atomIndex: number, charge: number) => void
   onBuilderSetActiveCenter: (atomIndex: number) => void
   onBuilderAddSubstituent: () => void
   onBuilderAutoSelectAdded: (enabled: boolean) => void
@@ -333,6 +347,41 @@ function netChargeHtml(resolved: ResolvedMolecule): string {
 }
 
 /**
+ * One-line fix for an unbalanced compound with a multivalent metal:
+ * "Fe³⁺ needs 1 more Cl⁻, or switch to Fe²⁺." Empty when neutral.
+ */
+function balanceHint(resolved: ResolvedMolecule): string {
+  const charges = formalCharges(resolved)
+  const net = charges.reduce((sum, fc) => sum + fc, 0)
+  if (net === 0) return ''
+  const metal = resolved.atoms.find(
+    (a) =>
+      isMultivalent(a.element) &&
+      resolved.bonds.some((b) => b.ionic && b.cation === a.index),
+  )
+  if (!metal) return ''
+  const charge = charges[metal.index]
+  const options = ionChargeOptions(metal.element)
+  const here = ionLabel(metal.element, charge)
+  if (net > 0) {
+    const partnerBond = resolved.bonds.find((b) => b.ionic && b.cation === metal.index)
+    const partner = partnerBond ? (partnerBond.a === metal.index ? partnerBond.b : partnerBond.a) : -1
+    const partnerAtom = resolved.atoms.find((a) => a.index === partner)
+    const q = partnerAtom ? charges[partnerAtom.index] : 0
+    const lower = options.includes(charge - net) ? ionLabel(metal.element, charge - net) : null
+    const need =
+      partnerAtom && q < 0 && net % -q === 0
+        ? `${here} needs ${net / -q} more ${ionLabel(partnerAtom.element, q)}`
+        : `${net}+ charge is left over on ${here}`
+    return `${need}${lower ? `, or switch to ${lower}` : ''}.`
+  }
+  const higher = options.includes(charge - net) ? ionLabel(metal.element, charge - net) : null
+  return higher
+    ? `Too much negative charge for ${here}; switch to ${higher} to balance it.`
+    : `Too much negative charge for ${here}; remove an anion to balance it.`
+}
+
+/**
  * Polarity explanation for a Builder molecule in the Visualizer (its `notes`
  * describe the VSEPR snap, not polarity), naming the most polar bond and the
  * shape when it has a single center.
@@ -554,7 +603,38 @@ function searchResultButton(el: string, selected: string): string {
     </button>`
 }
 
-function paletteHtml(selected: string): string {
+/** "Fe³⁺" for a metal symbol plus charge. */
+function ionLabel(element: string, charge: number | undefined): string {
+  return charge === undefined ? element : `${element}${formatFormalChargeSuper(charge)}`
+}
+
+/** Segmented "Charge [Fe²⁺] [Fe³⁺]" chips; empty unless the metal is multivalent. */
+function ionChargeChipsHtml(
+  element: string,
+  active: number | undefined,
+  atomIndex: number | null = null,
+): string {
+  if (!isMultivalent(element)) return ''
+  const name = (ELEMENTS[element]?.name ?? element).toLowerCase()
+  const target =
+    atomIndex === null
+      ? 'data-builder-ion-charge'
+      : `data-builder-atom-index="${atomIndex}" data-builder-atom-charge`
+  const chips = ionChargeOptions(element)
+    .map(
+      (c) => `<button type="button" class="ion-charge-chip ${c === active ? 'active' : ''}"
+        ${target}="${c}" aria-pressed="${c === active}"
+        title="${name}(${romanNumeral(c)}): ${element} gives away ${c} electron${c === 1 ? '' : 's'}">${ionLabel(element, c)}</button>`,
+    )
+    .join('')
+  return `
+    <div class="ion-charge-row" role="group" aria-label="${element} ion charge">
+      <span class="ion-charge-label">Charge</span>
+      <div class="ion-charge-chips">${chips}</div>
+    </div>`
+}
+
+function paletteHtml(selected: string, chargeChips = ''): string {
   const selectedInfo = ELEMENTS[selected]
   const selectedHex = selectedInfo
     ? `#${selectedInfo.color.toString(16).padStart(6, '0')}`
@@ -586,6 +666,7 @@ function paletteHtml(selected: string): string {
       <strong class="builder-selected-sym">${selected}</strong>
       <span class="builder-selected-name">${selectedInfo?.name ?? selected}</span>
     </div>
+    ${chargeChips}
     <div class="builder-quick">
       <span class="field-label">Common</span>
       <div class="builder-quick-row" role="listbox" aria-label="Common elements">
@@ -830,9 +911,18 @@ export function bindControls(
 
   const onBuilderClick = (e: Event) => {
     const t = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-make-center], [data-builder-fill-h], [data-builder-replace], [data-builder-delete-selected], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-snap-whole-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced]',
+      '[data-builder-tool], [data-builder-target], [data-element], [data-builder-bond-order], [data-builder-add-sub], [data-builder-make-center], [data-builder-fill-h], [data-builder-replace], [data-builder-delete-selected], [data-builder-clear], [data-snap-bond], [data-set-order], [data-builder-snap-vsepr], [data-builder-snap-whole-vsepr], [data-builder-undo], [data-builder-redo], [data-builder-load-viz], [data-builder-load-induced], [data-builder-ion-charge], [data-builder-atom-charge]',
     )
     if (!t) return
+    if (t.dataset.builderIonCharge) {
+      handlers.onBuilderIonCharge(parseInt(t.dataset.builderIonCharge, 10))
+    }
+    if (t.dataset.builderAtomCharge && t.dataset.builderAtomIndex) {
+      handlers.onBuilderSetAtomCharge(
+        parseInt(t.dataset.builderAtomIndex, 10),
+        parseInt(t.dataset.builderAtomCharge, 10),
+      )
+    }
     if (t.dataset.builderTool) {
       handlers.onBuilderTool(t.dataset.builderTool as BuilderTool)
     }
@@ -1227,12 +1317,16 @@ export function bindControls(
         )
       const neededH = hasCentral ? totalNeededHydrogens(state.builder) : 0
       const activePaletteEl = state.builder.paletteElement
+      const paletteCharge = isMultivalent(activePaletteEl)
+        ? paletteIonCharge(state.builder, activePaletteEl)
+        : undefined
+      const paletteLabel = ionLabel(activePaletteEl, paletteCharge)
       const canReplace =
         hasSelection &&
         selectedAtom !== null &&
         canReplaceAtom(state.builder, selectedIdx, activePaletteEl)
       const addTitle = canAdd
-        ? `Add ${state.builder.paletteElement}`
+        ? `Add ${paletteLabel}`
         : (addBondIonicViolation(
             state.builder,
             addParent,
@@ -1241,12 +1335,20 @@ export function bindControls(
           ) ?? `No room on ${centralAtom?.element ?? 'the center'} for another bond of this order`)
       const replaceTitle = !hasSelection
         ? 'Select an atom to replace'
-        : selectedAtom?.element === activePaletteEl
-          ? `Selected atom is already ${activePaletteEl}`
+        : selectedAtom?.element === activePaletteEl &&
+            !isRecharge(state.builder, selectedIdx, activePaletteEl)
+          ? `Selected atom is already ${paletteLabel}`
           : !canReplace
             ? (replaceIonicViolation(state.builder, selectedIdx, activePaletteEl) ??
               `Cannot replace with ${activePaletteEl} — too many bonds for that element`)
-            : `Change selected ${selectedAtom?.element ?? 'atom'} to ${activePaletteEl}`
+            : `Change selected ${
+                selectedAtom
+                  ? ionLabel(
+                      selectedAtom.element,
+                      isMultivalent(selectedAtom.element) ? selectedAtom.ionCharge : undefined,
+                    )
+                  : 'atom'
+              } to ${paletteLabel}`
       const bondFromReady = state.builder.tool === 'bond' && hasSelection
       left.innerHTML = `
         <section class="control-block">
@@ -1262,10 +1364,10 @@ export function bindControls(
                   ? 'Drag the molecule to rotate (Shift-drag to roll). Drag empty space to pan. Click an atom to select. Esc or click View again to exit.'
                   : 'Add grows from the highlighted central atom. Replace swaps the selected atom.'
           }</p>
-          ${paletteHtml(activePaletteEl)}
+          ${paletteHtml(activePaletteEl, ionChargeChipsHtml(activePaletteEl, paletteCharge))}
           <div class="builder-add-row ${hasCentral ? 'has-bonds' : ''}">
             <button type="button" class="primary-btn" data-builder-add-sub title="${addTitle}" ${canAdd ? '' : 'disabled'}>
-              + Add ${state.builder.paletteElement}
+              + Add ${paletteLabel}
             </button>
             ${
               hasCentral
@@ -1326,7 +1428,7 @@ export function bindControls(
               </button>
               <button type="button" class="tool-btn" data-builder-replace
                 title="${replaceTitle}"
-                ${canReplace ? '' : 'disabled'}>Replace → ${activePaletteEl}</button>
+                ${canReplace ? '' : 'disabled'}>Replace → ${paletteLabel}</button>
             </div>
             <button type="button" class="tool-btn builder-icon-btn builder-view-btn ${state.builder.tool === 'view' ? 'active' : ''}"
               data-builder-tool="view"
@@ -1384,10 +1486,19 @@ export function bindControls(
           <h2>VSEPR</h2>
           <button type="button" class="primary-btn vsepr-snap-btn" data-builder-snap-whole-vsepr
             ${state.builder.atoms.length >= 2 ? '' : 'disabled'}>
-            <svg class="vsepr-snap-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-              <path d="M12 13 L12 4 M12 13 L4.5 17.5 M12 13 L19.5 17.5" />
-              <circle cx="12" cy="13" r="3" fill="currentColor" stroke="none" />
-            </svg>
+            <svg class="vsepr-snap-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <g class="vsepr-snap-molecule">
+                <path d="M10.5 13.5 L10.5 4.5 M10.5 13.5 L3.5 18" />
+                <path d="M10.5 13.5 L17 10" stroke-dasharray="1.6 1.9" opacity="0.75" />
+                <path d="M10.5 13.5 L15.6 21.6 L18.4 19.4 Z" fill="currentColor" stroke-width="0.8" stroke-linejoin="round" />
+                <g fill="currentColor" stroke="none">
+                  <circle cx="10.5" cy="4" r="2.1" />
+                  <circle cx="3.2" cy="18.3" r="2.1" />
+                  <circle cx="17.4" cy="9.8" r="1.6" opacity="0.75" />
+                  <circle cx="17.2" cy="20.6" r="2.6" />
+                  <circle cx="10.5" cy="13.5" r="3.3" />
+                </g>
+              </g>            </svg>
             Snap molecule to VSEPR
           </button>
         </section>
@@ -1605,9 +1716,18 @@ export function bindControls(
           ${
             builder
               ? `
+            ${(() => {
+              const name = ionicCompoundName(resolved.atoms, resolved.bonds)
+              return name ? `<div><dt>Name</dt><dd class="compound-name">${name}</dd></div>` : ''
+            })()}
             <div><dt>Atoms</dt><dd>${state.builder.atoms.length}</dd></div>
             <div><dt>Bonds</dt><dd>${state.builder.bonds.length}</dd></div>
-            <div><dt>Charge</dt><dd>${netChargeHtml(resolved)}</dd></div>
+            ${(() => {
+              const hint = balanceHint(resolved)
+              return `<div class="${hint ? 'facts-polarity' : ''}"><dt>Charge</dt><dd>${netChargeHtml(resolved)}</dd>${
+                hint ? `<p class="polarity-explain balance-hint">${hint}</p>` : ''
+              }</div>`
+            })()}
             ${
               resolved.bonds.length
                 ? `<div><dt>Bonding</dt><dd>${
@@ -1711,6 +1831,16 @@ export function bindControls(
               const cls = fc > 0 ? 'fc-pos' : 'fc-neg'
               return `<p class="fc-inspector">Formal charge · <span class="${cls}">${formatFormalCharge(fc)}</span></p>`
             })()}
+            ${
+              builder
+                ? ionChargeChipsHtml(
+                    selected.element,
+                    state.builder.atoms[selected.index]?.ionCharge ??
+                      defaultIonCharge(selected.element),
+                    selected.index,
+                  )
+                : ''
+            }
           </div>`
             : ''
         }

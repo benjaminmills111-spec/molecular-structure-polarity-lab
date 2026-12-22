@@ -584,6 +584,12 @@ select {
   row-gap: 6px;
 }
 
+.facts dd.compound-name {
+  font-family: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .polarity-explain {
   grid-column: 1 / -1;
   margin: 0;
@@ -1525,7 +1531,13 @@ select {
   min-width: 0;
 }
 
+.builder-actions .builder-tools-3 {
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1fr) minmax(0, 1.15fr);
+}
+
 .builder-tools-3 [data-builder-replace] {
+  padding-left: 6px;
+  padding-right: 6px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1592,6 +1604,23 @@ select {
 
 .vsepr-snap-icon {
   flex-shrink: 0;
+  overflow: visible;
+}
+
+.vsepr-snap-molecule {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.vsepr-snap-btn:not(:disabled):hover .vsepr-snap-molecule {
+  transform: rotate(-12deg) scale(1.06);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vsepr-snap-molecule {
+    transition: none;
+  }
 }
 .builder-insight {
   margin: 12px 0 4px;
@@ -2944,6 +2973,59 @@ select {
   font-size: 0.9rem;
   font-weight: 700;
   line-height: 1;
+}
+
+.ion-charge-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -2px 0 8px;
+}
+
+.selected-atom .ion-charge-row {
+  margin: 8px 0 0;
+}
+
+.ion-charge-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.ion-charge-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ion-charge-chip {
+  appearance: none;
+  min-width: 44px;
+  padding: 4px 9px;
+  border: 1.5px solid var(--line);
+  border-radius: 999px;
+  background: #132632;
+  color: var(--ink);
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+
+.ion-charge-chip:hover:not(.active) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ion-charge-chip.active {
+  background: linear-gradient(180deg, #2be0c2 0%, #15a890 100%);
+  border-color: #6af2dc;
+  color: #07201c;
+  box-shadow: 0 0 10px rgba(45, 226, 197, 0.3);
 }
 
 .builder-bond-hint {

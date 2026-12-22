@@ -1,5 +1,5 @@
 import type { ResolvedMolecule } from '../model/geometry'
-import { formatFormalCharge } from '../model/formalCharge'
+import { formatFormalCharge, loneMetalValenceDots } from '../model/formalCharge'
 import { ionFragments, type IonFragment } from '../model/ionic'
 import {
   findAllHeavyRings,
@@ -136,6 +136,8 @@ const FORMAL_CHARGE_ANGLE = -Math.PI / 4
 const LP_DOT_DIST = 17
 const LP_DOT_SEP = 3.2
 const LP_DOT_R = 2.2
+/** Right, left, top, bottom: the order single valence dots fill an atom's sides. */
+const VALENCE_DOT_SIDES = [0, Math.PI, -Math.PI / 2, Math.PI / 2]
 const FC_BASE_DIST = 15.5
 const FC_PAD = 9
 /** Space between neighboring ions written side by side. */
@@ -1007,6 +1009,33 @@ export function renderLewisSvg(
     const dirs =
       atom.lonePairs > 0 ? lonePairAngles(p, neighbors, atom.lonePairs) : []
     lpDirsByAtom.set(atom.index, dirs)
+    const valenceDots = loneMetalValenceDots(atom, bonds)
+    if (valenceDots > 0) {
+      // One dot per side before any pair up (·Mg·, Al with three single dots).
+      const perSide = VALENCE_DOT_SIDES.map(
+        (_, s) => Math.floor(valenceDots / 4) + (s < valenceDots % 4 ? 1 : 0),
+      )
+      const used: number[] = []
+      VALENCE_DOT_SIDES.forEach((ang, s) => {
+        if (!perSide[s]) return
+        used.push(ang)
+        const mx = p.x + Math.cos(ang) * LP_DOT_DIST
+        const my = p.y + Math.sin(ang) * LP_DOT_DIST
+        const sep = perSide[s] > 1 ? LP_DOT_SEP : 0
+        const tx = -Math.sin(ang) * sep
+        const ty = Math.cos(ang) * sep
+        lpDots.push(
+          `<circle class="lewis-dot" cx="${(mx + tx).toFixed(1)}" cy="${(my + ty).toFixed(1)}" r="${LP_DOT_R}" />`,
+        )
+        if (sep) {
+          lpDots.push(
+            `<circle class="lewis-dot" cx="${(mx - tx).toFixed(1)}" cy="${(my - ty).toFixed(1)}" r="${LP_DOT_R}" />`,
+          )
+        }
+      })
+      lpDirsByAtom.set(atom.index, used)
+      continue
+    }
     if (!dirs.length) continue
     for (const ang of dirs) {
       const mx = p.x + Math.cos(ang) * LP_DOT_DIST

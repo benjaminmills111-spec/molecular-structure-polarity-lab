@@ -10,6 +10,8 @@ export interface ResolvedAtom {
   lonePairs: number
   lonePairDirs?: Vec3[]
   en: number
+  /** Chosen cation charge for multivalent metals (Fe²⁺ vs Fe³⁺) */
+  ionCharge?: number
 }
 
 export interface ResolvedBond {
@@ -163,6 +165,7 @@ export function resolveMolecule(
     lonePairs: atom.lonePairs,
     lonePairDirs: atom.lonePairDirs?.map((d) => [...d] as Vec3),
     en: getEn(atom.element, index),
+    ionCharge: atom.ionCharge,
   }))
 
   const bonds: ResolvedBond[] = bondMeta.map((bond, index) => {

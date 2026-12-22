@@ -8,6 +8,8 @@ export interface AtomSpec {
   lonePairs: number
   /** Optional explicit unit directions for lone pairs (e.g. from VSEPR snap) */
   lonePairDirs?: Vec3[]
+  /** Chosen cation charge for multivalent metals (Fe²⁺ vs Fe³⁺) */
+  ionCharge?: number
 }
 
 export interface BondSpec {

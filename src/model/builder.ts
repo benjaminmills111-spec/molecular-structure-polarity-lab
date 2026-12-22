@@ -1,7 +1,15 @@
 import { ELEMENTS, defaultBondLength } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
-import { valenceElectrons } from './formalCharge'
-import { bondRole, ionicCation, ionicCompoundFormula, ionicViolation } from './ionic'
+import { formatFormalChargeSuper, isMainGroupMetal, valenceElectrons } from './formalCharge'
+import { defaultIonCharge, ionChargeOptions } from '../data/ionCharges'
+import { ionicCompoundName } from './ionNames'
+import {
+  bondRole,
+  ionicCation,
+  ionicCompoundFormula,
+  ionicViolation,
+  isIonicBond,
+} from './ionic'
 import {
   distance,
   midpoint,
@@ -30,6 +38,10 @@ export interface BuilderAtom {
   manualLonePairs?: boolean
   /** Optional unit vectors from VSEPR snap for exact lone-pair lobe placement */
   lonePairDirs?: Vec3[]
+  /** H removed by raising a bond order; lowering it again puts up to this many back */
+  strippedH?: number
+  /** Chosen cation charge for metals in METAL_ION_CHARGES (Fe²⁺ vs Fe³⁺) */
+  ionCharge?: number
 }
 
 export interface BuilderBond {
@@ -56,6 +68,8 @@ export interface BuilderState {
    * hydrogen. When false, the current selection/center is kept.
    */
   autoSelectAdded: boolean
+  /** Charge chip picked on the palette per multivalent metal (Fe → 3) */
+  paletteIonCharge?: Record<string, number>
 }
 
 export function createEmptyBuilder(): BuilderState {
@@ -154,7 +168,7 @@ function sub(n: number): string {
 export function builderToDef(builder: BuilderState): MoleculeDef {
   return {
     id: 'custom',
-    name: 'Custom molecule',
+    name: ionicCompoundName(builder.atoms, builder.bonds) ?? 'Custom molecule',
     formula:
       ionicCompoundFormula(builder.atoms, builder.bonds) ??
       formulaFromAtoms(builder.atoms, builder.bonds),
@@ -169,6 +183,7 @@ export function builderToDef(builder: BuilderState): MoleculeDef {
       position: [...a.position] as Vec3,
       lonePairs: a.lonePairs,
       lonePairDirs: a.lonePairDirs?.map((d) => [...d] as Vec3),
+      ...(a.ionCharge !== undefined ? { ionCharge: a.ionCharge } : {}),
     })),
     bonds: builder.bonds.map((b) => ({ ...b })),
     notes: '',
@@ -192,6 +207,7 @@ export function resolveBuilder(
     lonePairs: atom.lonePairs,
     lonePairDirs: atom.lonePairDirs?.map((d) => [...d] as Vec3),
     en: getEn(atom.element, index),
+    ionCharge: atom.ionCharge,
   }))
 
   const bonds: ResolvedBond[] = builder.bonds.map((bond, index) => {
@@ -326,6 +342,8 @@ export function maxLonePairsForAtom(
 ): number {
   const atom = builder.atoms[index]
   if (!atom) return 0
+  // A lone Na / Mg / Al atom shows its valence electrons as single dots, not pairs.
+  if (isMainGroupMetal(atom.element) && atomBondCount(builder, index) === 0) return 0
   let covalentOrders = 0
   for (const b of builder.bonds) {
     if (b.a !== index && b.b !== index) continue
@@ -345,9 +363,13 @@ export function maxLonePairsForAtom(
       bondRole(builder.atoms, builder.bonds, b, index) === 'cation',
   )
   const V = valenceElectrons(atom.element)
+  // Sn²⁺ / Pb²⁺ / Tl⁺ keep an inert pair; Sn⁴⁺ / Pb⁴⁺ / Tl³⁺ keep none.
   const byCation =
     isCation && V !== null
-      ? Math.max(0, Math.floor((V - octetLoad(builder, index)) / 2))
+      ? Math.max(
+          0,
+          Math.floor((V - (atom.ionCharge ?? octetLoad(builder, index))) / 2),
+        )
       : MAX_CENTRAL_LONE_PAIRS
   return Math.min(MAX_CENTRAL_LONE_PAIRS, byOctet, bySteric, byCation)
 }
@@ -374,7 +396,7 @@ export function canAddBondToAtom(
   if (!atom) return false
   if (order > maxElectronPairs(element)) return false
   if (atomBondCount(builder, parent) >= MAX_STERIC_NUMBER) return false
-  const atoms = [...builder.atoms, { element, position: [0, 0, 0] as Vec3, lonePairs: 0 }]
+  const atoms = [...builder.atoms, newAtom(builder, element, [0, 0, 0])]
   const bonds = [...builder.bonds, { a: parent, b: builder.atoms.length, order }]
   if (exceedsPairs(atoms, bonds, parent)) return false
   return addBondIonicViolation(builder, parent, element, order) === null
@@ -389,7 +411,7 @@ export function addBondIonicViolation(
 ): string | null {
   const n = builder.atoms.length
   return ionicViolation(
-    [...builder.atoms, { element }],
+    [...builder.atoms, newAtom(builder, element, [0, 0, 0])],
     [...builder.bonds, { a: parent, b: n, order }],
     [parent, n],
   )
@@ -572,7 +594,8 @@ function findCyclePath(
   for (const bond of builder.bonds) {
     if (
       (bond.a === start && bond.b === end) ||
-      (bond.a === end && bond.b === start)
+      (bond.a === end && bond.b === start) ||
+      isIonicBond(builder.atoms, builder.bonds, bond)
     ) {
       continue
     }
@@ -704,7 +727,7 @@ function reshapeClosedCycle(
   const path = findCyclePath(builder, a, b)
   if (!path || path.length < 3) return builder
 
-  const rings = findAllHeavyRings(builder.atoms, builder.bonds)
+  const rings = findAllHeavyRings(builder.atoms, covalentBonds(builder))
   const prefer =
     rings.find((r) => cycleKey(r) === cycleKey(path)) ?? path
   const layoutRings =
@@ -823,12 +846,194 @@ export function bondAtoms(
         : atom,
     ),
   }
+  if (isIonicBond(next.atoms, next.bonds, next.bonds[next.bonds.length - 1])) {
+    return placeBridgingIons(syncAutoLonePairs(next))
+  }
   // Only tidy when closing a cycle leaves a clearly distorted shape.
   const path = findCyclePath(next, prepared.a, prepared.b)
   if (path && path.length >= 3 && cycleLooksWeird(next, path)) {
     next = reshapeClosedCycle(next, prepared.a, prepared.b, order)
   }
   return syncAutoLonePairs(next)
+}
+
+/** Bonds that share electrons (ionic attractions dropped). */
+export function covalentBonds(builder: BuilderState): BuilderBond[] {
+  return builder.bonds.filter((b) => !isIonicBond(builder.atoms, builder.bonds, b))
+}
+
+/** Fragment id per atom, joining atoms through covalent bonds only (one id per ion). */
+function covalentFragments(builder: BuilderState): number[] {
+  const id = new Array<number>(builder.atoms.length).fill(-1)
+  const covalent = covalentBonds(builder)
+  let next = 0
+  for (let s = 0; s < builder.atoms.length; s++) {
+    if (id[s] >= 0) continue
+    id[s] = next
+    const stack = [s]
+    while (stack.length) {
+      const u = stack.pop()!
+      for (const b of covalent) {
+        const v = b.a === u ? b.b : b.b === u ? b.a : -1
+        if (v >= 0 && id[v] < 0) {
+          id[v] = next
+          stack.push(v)
+        }
+      }
+    }
+    next++
+  }
+  return id
+}
+
+/**
+ * Bonds to follow when laying out the structure: every bond except repeat
+ * ionic bonds between one atom and the same ion (Ca²⁺'s second line to
+ * CO₃²⁻), so those extra lines never form rings or drag atoms twice.
+ */
+export function layoutBonds(builder: BuilderState): BuilderBond[] {
+  const frag = covalentFragments(builder)
+  const seen = new Set<string>()
+  return builder.bonds.filter((b) => {
+    if (!isIonicBond(builder.atoms, builder.bonds, b)) return true
+    const ka = `${b.a}>${frag[b.b]}`
+    const kb = `${b.b}>${frag[b.a]}`
+    if (seen.has(ka) || seen.has(kb)) return false
+    seen.add(ka)
+    seen.add(kb)
+    return true
+  })
+}
+
+/** Formal charge of a builder atom (ionic bonds share no electrons), or null when unsupported. */
+function builderFormalCharge(builder: BuilderState, index: number): number | null {
+  const atom = builder.atoms[index]
+  if (
+    atom?.ionCharge !== undefined &&
+    builder.bonds.some(
+      (b) =>
+        (b.a === index || b.b === index) &&
+        bondRole(builder.atoms, builder.bonds, b, index) === 'cation',
+    )
+  ) {
+    return atom.ionCharge
+  }
+  const V = atom ? valenceElectrons(atom.element) : null
+  if (V === null) return null
+  return V - 2 * atom.lonePairs - covalentOrderSum(builder.atoms, builder.bonds, index)
+}
+
+/**
+ * A cation with charge left over after its ionic bonds also bonds to the
+ * other negative atoms of the same element in the ion it already touches
+ * (Ca²⁺ to both O⁻ of CO₃²⁻), then sits between them.
+ */
+export function completeIonicBonds(builder: BuilderState): BuilderState {
+  const frag = covalentFragments(builder)
+  let state = builder
+  for (let i = 0; i < state.atoms.length; i++) {
+    for (;;) {
+      const charge = builderFormalCharge(state, i)
+      if (charge === null || charge <= 0) break
+      let lost = 0
+      const partners: number[] = []
+      for (const b of state.bonds) {
+        if (b.a !== i && b.b !== i) continue
+        if (bondRole(state.atoms, state.bonds, b, i) !== 'cation') continue
+        lost += b.order
+        partners.push(b.a === i ? b.b : b.a)
+      }
+      if (lost >= charge || !partners.length) break
+      const partnerFrags = new Set(partners.map((p) => frag[p]))
+      const partnerElements = new Set(partners.map((p) => state.atoms[p].element))
+      let best = -1
+      let bestDist = Infinity
+      for (let j = 0; j < state.atoms.length; j++) {
+        if (j === i || partners.includes(j)) continue
+        if (!partnerFrags.has(frag[j]) || !partnerElements.has(state.atoms[j].element)) continue
+        const fc = builderFormalCharge(state, j)
+        if (fc === null || fc >= 0) continue
+        let gained = 0
+        for (const b of state.bonds) {
+          if ((b.a === j || b.b === j) && bondRole(state.atoms, state.bonds, b, j) === 'anion') {
+            gained += b.order
+          }
+        }
+        if (gained >= -fc) continue
+        const bond: BuilderBond = { a: i, b: j, order: 1 }
+        const bonds = [...state.bonds, bond]
+        if (ionicCation(state.atoms, bonds, bond) !== i) continue
+        if (ionicViolation(state.atoms, bonds, [i, j]) !== null) continue
+        const d = distance(state.atoms[i].position, state.atoms[j].position)
+        if (d < bestDist) {
+          bestDist = d
+          best = j
+        }
+      }
+      if (best < 0) break
+      state = { ...state, bonds: [...state.bonds, { a: i, b: best, order: 1 }] }
+    }
+  }
+  if (state === builder) return builder
+  return placeBridgingIons(syncAutoLonePairs(state))
+}
+
+/**
+ * Monatomic ions held by several atoms of one ion sit between them, just off
+ * the ion's edge (Ca²⁺ beside both O⁻ of CO₃²⁻).
+ */
+export function placeBridgingIons(builder: BuilderState): BuilderState {
+  const frag = covalentFragments(builder)
+  const fragSize = new Map<number, number>()
+  for (const f of frag) fragSize.set(f, (fragSize.get(f) ?? 0) + 1)
+  const pos = builder.atoms.map((a) => [...a.position] as Vec3)
+  let moved = false
+
+  for (let i = 0; i < builder.atoms.length; i++) {
+    if (fragSize.get(frag[i]) !== 1) continue
+    const partners: number[] = []
+    for (const b of builder.bonds) {
+      if (b.a !== i && b.b !== i) continue
+      if (!isIonicBond(builder.atoms, builder.bonds, b)) continue
+      partners.push(b.a === i ? b.b : b.a)
+    }
+    if (partners.length < 2) continue
+    const f = frag[partners[0]]
+    if (!partners.every((p) => frag[p] === f)) continue
+
+    const centroid = (idx: number[]): Vec3 => {
+      const c: Vec3 = [0, 0, 0]
+      for (const k of idx) for (let d = 0; d < 3; d++) c[d] += pos[k][d] / idx.length
+      return c
+    }
+    const mid = centroid(partners)
+    const ionCenter = centroid(frag.flatMap((g, k) => (g === f ? [k] : [])))
+    let out: Vec3 = [mid[0] - ionCenter[0], mid[1] - ionCenter[1], mid[2] - ionCenter[2]]
+    if (Math.hypot(...out) < 1e-3) out = [pos[i][0] - mid[0], pos[i][1] - mid[1], pos[i][2] - mid[2]]
+    if (Math.hypot(...out) < 1e-3) out = [0, 1, 0]
+    const n = Math.hypot(...out)
+    const dir: Vec3 = [out[0] / n, out[1] / n, out[2] / n]
+
+    const len =
+      partners.reduce(
+        (s, p) => s + defaultBondLength(builder.atoms[i].element, builder.atoms[p].element, 1),
+        0,
+      ) / partners.length
+    const spread = Math.max(...partners.map((p) => distance(pos[p], mid)))
+    const h = Math.sqrt(Math.max(len * len - spread * spread, 0.25 * len * len))
+    pos[i] = [mid[0] + dir[0] * h, mid[1] + dir[1] * h, mid[2] + dir[2] * h]
+    moved = true
+  }
+
+  if (!moved) return builder
+  const origin = pos[builder.centralAtom] ?? ([0, 0, 0] as Vec3)
+  return {
+    ...builder,
+    atoms: builder.atoms.map((a, k) => ({
+      ...a,
+      position: [pos[k][0] - origin[0], pos[k][1] - origin[1], pos[k][2] - origin[2]] as Vec3,
+    })),
+  }
 }
 
 /**
@@ -892,16 +1097,8 @@ export function syncAutoLonePairs(builder: BuilderState): BuilderState {
 export function neededHydrogens(builder: BuilderState, atomIndex: number): number {
   const atom = builder.atoms[atomIndex]
   if (!atom) return 0
-  const info = ELEMENTS[atom.element]
-  if (!info) return 0
-  let targetBonds = 0
-  if (atom.element === 'B' || atom.element === 'Al') {
-    targetBonds = 3
-  } else if (info.group >= 14 && info.group <= 17) {
-    targetBonds = 18 - info.group
-  } else {
-    return 0
-  }
+  const targetBonds = typicalValence(atom.element)
+  if (targetBonds === null) return 0
   const needed = Math.max(0, targetBonds - atomBondOrderSum(builder, atomIndex))
   const currentBonds = atomBondCount(builder, atomIndex)
   const remainingSlots = Math.max(0, MAX_STERIC_NUMBER - currentBonds)
@@ -925,7 +1122,7 @@ export function setCentralAtom(
   if (!builder.atoms.length) {
     return syncAutoLonePairs({
       ...builder,
-      atoms: [{ element, position: [0, 0, 0], lonePairs: 0 }],
+      atoms: [newAtom(builder, element, [0, 0, 0])],
       bonds: [],
       centralAtom: 0,
       paletteTarget: 'substituent',
@@ -944,11 +1141,16 @@ export function canReplaceAtom(
   if (index < 0 || index >= builder.atoms.length) return false
   if (!ELEMENTS[element]) return false
   const atom = builder.atoms[index]
-  if (!atom || atom.element === element) return false
+  if (!atom) return false
+  if (atom.element === element) {
+    return isRecharge(builder, index, element) && replaceIonicViolation(builder, index, element) === null
+  }
   const bonds = atomBondCount(builder, index)
   const orderSum = atomBondOrderSum(builder, index)
   if (bonds > MAX_STERIC_NUMBER) return false
-  const replaced = builder.atoms.map((a, i) => (i === index ? { ...a, element } : a))
+  const replaced = builder.atoms.map((a, i) =>
+    i === index ? { ...a, element, ionCharge: paletteIonCharge(builder, element) } : a,
+  )
   if (exceedsPairs(replaced, builder.bonds, index)) return false
   // Period-1 atoms (H/He) can have at most one single bond
   if (ELEMENTS[element]?.period === 1 && (bonds > 1 || orderSum > 1)) return false
@@ -961,8 +1163,13 @@ export function replaceIonicViolation(
   index: number,
   element: string,
 ): string | null {
+  if (isRecharge(builder, index, element)) {
+    return ionChargeChangeReason(builder, index, paletteIonCharge(builder, element)!)
+  }
   // Swapping elements can turn bonds ionic (or back), so recheck this atom and its neighbors.
-  const atoms = builder.atoms.map((a, i) => (i === index ? { ...a, element } : a))
+  const atoms = builder.atoms.map((a, i) =>
+    i === index ? { ...a, element, ionCharge: paletteIonCharge(builder, element) } : a,
+  )
   const neighbors = builder.bonds
     .filter((b) => b.a === index || b.b === index)
     .map((b) => (b.a === index ? b.b : b.a))
@@ -976,15 +1183,97 @@ export function replaceAtom(
   element: string,
 ): BuilderState {
   if (!canReplaceAtom(builder, index, element)) return builder
+  if (isRecharge(builder, index, element)) {
+    return setAtomIonCharge(builder, index, paletteIonCharge(builder, element)!)
+  }
   const atoms = builder.atoms.map((a, i) =>
     i === index
-      ? { ...a, element, manualLonePairs: false, lonePairDirs: undefined }
+      ? {
+          ...a,
+          element,
+          manualLonePairs: false,
+          lonePairDirs: undefined,
+          strippedH: undefined,
+          ionCharge: paletteIonCharge(builder, element),
+        }
       : a,
   )
   return syncAutoLonePairs({
     ...builder,
     atoms,
     paletteTarget: 'substituent',
+  })
+}
+
+/** Charge a newly placed `element` gets: the palette chip, else the metal's default. */
+export function paletteIonCharge(builder: BuilderState, element: string): number | undefined {
+  const options = ionChargeOptions(element)
+  if (!options.length) return undefined
+  const picked = builder.paletteIonCharge?.[element]
+  return picked !== undefined && options.includes(picked) ? picked : defaultIonCharge(element)
+}
+
+/** True when Replace would keep atom `index`'s element and only change its ion charge. */
+export function isRecharge(builder: BuilderState, index: number, element: string): boolean {
+  const atom = builder.atoms[index]
+  if (!atom || atom.element !== element) return false
+  const charge = paletteIonCharge(builder, element)
+  return charge !== undefined && charge !== (atom.ionCharge ?? defaultIonCharge(element))
+}
+
+function newAtom(builder: BuilderState, element: string, position: Vec3): BuilderAtom {
+  const ionCharge = paletteIonCharge(builder, element)
+  return ionCharge === undefined
+    ? { element, position, lonePairs: 0 }
+    : { element, position, lonePairs: 0, ionCharge }
+}
+
+/** Student-facing reason atom `index` cannot switch to `charge`, or null when it can. */
+export function ionChargeChangeReason(
+  builder: BuilderState,
+  index: number,
+  charge: number,
+): string | null {
+  const atom = builder.atoms[index]
+  if (!atom) return 'Select an atom first.'
+  const el = atom.element
+  if (!ionChargeOptions(el).includes(charge)) {
+    return `${el} does not form a ${el}${formatFormalChargeSuper(charge)} ion here.`
+  }
+  let given = 0
+  const anions: string[] = []
+  for (const b of builder.bonds) {
+    if (b.a !== index && b.b !== index) continue
+    const role = bondRole(builder.atoms, builder.bonds, b, index)
+    if (role === 'covalent') given += b.order
+    if (role !== 'cation') continue
+    given += b.order
+    anions.push(builder.atoms[b.a === index ? b.b : b.a].element)
+  }
+  if (given <= charge) return null
+  const counts = new Map<string, number>()
+  for (const an of anions) counts.set(an, (counts.get(an) ?? 0) + 1)
+  const attached = [...counts]
+    .map(([an, n]) => `${n > 1 ? `${n} ` : ''}${an}`)
+    .join(' + ')
+  const extra = given - charge
+  return `${el} has ${attached} attached; remove ${extra === 1 ? 'one' : extra} before switching to ${el}${formatFormalChargeSuper(charge)}.`
+}
+
+/** Change a placed metal's ion charge (no-op when `ionChargeChangeReason` refuses). */
+export function setAtomIonCharge(
+  builder: BuilderState,
+  index: number,
+  charge: number,
+): BuilderState {
+  const atom = builder.atoms[index]
+  if (!atom || atom.ionCharge === charge) return builder
+  if (ionChargeChangeReason(builder, index, charge) !== null) return builder
+  return syncAutoLonePairs({
+    ...builder,
+    atoms: builder.atoms.map((a, i) =>
+      i === index ? { ...a, ionCharge: charge, lonePairDirs: undefined } : a,
+    ),
   })
 }
 
@@ -1105,7 +1394,7 @@ export function addSubstituent(
 
   const newIndex = builder.atoms.length
   const atoms = clearSnappedLonePairs(
-    [...builder.atoms, { element, position: pos, lonePairs: 0 }],
+    [...builder.atoms, newAtom(builder, element, pos)],
     c,
   )
   return syncAutoLonePairs({
@@ -1315,18 +1604,129 @@ export function setBondOrder(
   bondIndex: number,
   order: 1 | 2 | 3,
 ): BuilderState {
+  return changeBondOrder(builder, bondIndex, order).state
+}
+
+/** Usual neutral covalent valence (C 4, N 3, O 2, halogens 1, B/Al 3), or null. */
+function typicalValence(element: string): number | null {
+  if (element === 'B' || element === 'Al') return 3
+  const info = ELEMENTS[element]
+  if (!info) return null
+  if (info.group >= 14 && info.group <= 17) return 18 - info.group
+  return null
+}
+
+/** Sum of covalent bond orders touching atom `index` (ionic attractions skipped). */
+function covalentOrderSum(atoms: BuilderAtom[], bonds: BuilderBond[], index: number): number {
+  let sum = 0
+  for (const b of bonds) {
+    if (b.a !== index && b.b !== index) continue
+    if (bondRole(atoms, bonds, b, index) !== 'covalent') continue
+    sum += b.order
+  }
+  return sum
+}
+
+/**
+ * Set a bond's order. Raising it strips terminal H from either end so the
+ * atom keeps its usual valence (ethane C–C → ethene C=C); lowering it puts
+ * back only H that an earlier raise stripped. `removed` lists the stripped
+ * atoms by their original indices; added H are appended at the end.
+ */
+export function changeBondOrder(
+  builder: BuilderState,
+  bondIndex: number,
+  order: 1 | 2 | 3,
+): { state: BuilderState; removed: number[] } {
+  const unchanged = { state: builder, removed: [] }
   const target = builder.bonds[bondIndex]
-  if (!target || target.order === order) return builder
-  const bonds = builder.bonds.map((b, i) =>
-    i === bondIndex ? { ...b, order } : b,
-  )
+  if (!target || target.order === order) return unchanged
+
+  let state = builder
+  let ia = target.a
+  let ib = target.b
+  const orig = builder.atoms.map((_, i) => i)
+  const removed: number[] = []
+  const withOrder = (s: BuilderState) =>
+    s.bonds.map((b) =>
+      (b.a === ia && b.b === ib) || (b.a === ib && b.b === ia) ? { ...b, order } : b,
+    )
+
   if (order > target.order) {
-    for (const idx of [target.a, target.b]) {
-      if (builder.atoms[idx] && exceedsPairs(builder.atoms, bonds, idx)) return builder
+    for (const which of ['a', 'b'] as const) {
+      const startIdx = which === 'a' ? ia : ib
+      const limit = (() => {
+        const typical = typicalValence(builder.atoms[startIdx].element)
+        const before = covalentOrderSum(builder.atoms, builder.bonds, startIdx)
+        return typical === null ? before : Math.max(typical, before)
+      })()
+      for (;;) {
+        const i = which === 'a' ? ia : ib
+        const bonds = withOrder(state)
+        const over =
+          covalentOrderSum(state.atoms, bonds, i) > limit ||
+          exceedsPairs(state.atoms, bonds, i) ||
+          ionicViolation(state.atoms, bonds, [i]) !== null
+        if (!over) break
+        const hBond = state.bonds.find((bond) => {
+          if (bond.a !== i && bond.b !== i) return false
+          const other = bond.a === i ? bond.b : bond.a
+          return state.atoms[other]?.element === 'H' && atomBondCount(state, other) === 1
+        })
+        if (!hBond) break
+        const hIdx = hBond.a === i ? hBond.b : hBond.a
+        const after = removeAtom(state, hIdx)
+        if (after === state || after.atoms.length !== state.atoms.length - 1) {
+          return unchanged
+        }
+        removed.push(orig[hIdx])
+        orig.splice(hIdx, 1)
+        if (hIdx < ia) ia -= 1
+        if (hIdx < ib) ib -= 1
+        const endpoint = which === 'a' ? ia : ib
+        state = {
+          ...after,
+          atoms: after.atoms.map((atom, k) =>
+            k === endpoint ? { ...atom, strippedH: (atom.strippedH ?? 0) + 1 } : atom,
+          ),
+        }
+      }
     }
   }
-  if (ionicViolation(builder.atoms, bonds, [target.a, target.b]) !== null) {
-    return builder
+
+  const bonds = withOrder(state)
+  if (order > target.order) {
+    for (const idx of [ia, ib]) {
+      if (state.atoms[idx] && exceedsPairs(state.atoms, bonds, idx)) return unchanged
+    }
   }
-  return syncAutoLonePairs({ ...builder, bonds })
+  if (ionicViolation(state.atoms, bonds, [ia, ib]) !== null) return unchanged
+  state = syncAutoLonePairs({ ...state, bonds })
+
+  if (order < target.order) {
+    for (const idx of [ia, ib]) {
+      const atom = builder.atoms[idx]
+      const typical = typicalValence(atom.element)
+      const before = covalentOrderSum(builder.atoms, builder.bonds, idx)
+      const limit = typical === null ? before : Math.max(typical, before)
+      const room = limit - covalentOrderSum(state.atoms, state.bonds, idx)
+      const refill = Math.min(atom.strippedH ?? 0, target.order - order, room)
+      let added = 0
+      for (let n = 0; n < refill; n++) {
+        const next = addSubstituent({ ...state, bondOrder: 1 }, 'H', undefined, idx)
+        if (next.atoms.length !== state.atoms.length + 1) break
+        state = { ...next, bondOrder: builder.bondOrder }
+        added++
+      }
+      if (added > 0) {
+        state = {
+          ...state,
+          atoms: state.atoms.map((a, k) =>
+            k === idx ? { ...a, strippedH: (a.strippedH ?? 0) - added || undefined } : a,
+          ),
+        }
+      }
+    }
+  }
+  return { state, removed }
 }

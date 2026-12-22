@@ -2,6 +2,9 @@ import { defaultBondLength, ELEMENTS } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
 import {
   builderToDef,
+  covalentBonds,
+  layoutBonds,
+  placeBridgingIons,
   syncAutoLonePairs,
   type BuilderBond,
   type BuilderState,
@@ -53,10 +56,10 @@ function ligandsOfCentral(builder: BuilderState, center: number): number[] {
   return [...new Set(ids)]
 }
 
-/** Counter-ions held to `center` by ionic bonds. */
+/** Counter-ions held to `center` by ionic bonds (one per ion). */
 function ionicPartnersOf(builder: BuilderState, center: number): number[] {
   const ids: number[] = []
-  for (const b of builder.bonds) {
+  for (const b of layoutBonds(builder)) {
     if (!bondIsIonic(builder, b)) continue
     if (b.a === center) ids.push(b.b)
     else if (b.b === center) ids.push(b.a)
@@ -182,13 +185,15 @@ function clearCounterIons(builder: BuilderState): BuilderState {
     ionicCount[comp[b.b]]++
   }
 
-  // Ball-and-stick ball radii as drawn (cations shrink 0.6×, anions swell 1.6×).
+  // Ball-and-stick ball radii as drawn (monatomic cations shrink 0.6×,
+  // monatomic anions swell 1.6×).
   const ionScale = new Map<number, number>()
   for (const b of ionic) {
     const cation = ionicCation(builder.atoms, builder.bonds, b)
     if (cation === null) continue
-    ionScale.set(cation, 0.6)
-    ionScale.set(cation === b.a ? b.b : b.a, 1.6)
+    const anion = cation === b.a ? b.b : b.a
+    if (size[comp[cation]] === 1) ionScale.set(cation, 0.6)
+    if (size[comp[anion]] === 1) ionScale.set(anion, 1.6)
   }
   const ball = (i: number) =>
     Math.max(0.18, (ELEMENTS[builder.atoms[i].element]?.radius ?? 0.5) * 0.55) *
@@ -263,12 +268,12 @@ function clearCounterIons(builder: BuilderState): BuilderState {
     moved = true
   }
 
-  if (!moved) return builder
+  if (!moved) return placeBridgingIons(builder)
   const origin = pos[builder.centralAtom] ?? ([0, 0, 0] as Vec3)
-  return {
+  return placeBridgingIons({
     ...builder,
     atoms: builder.atoms.map((a, i) => ({ ...a, position: sub(pos[i], origin) })),
-  }
+  })
 }
 
 /** Atom with the most bonds (prefer non-H, then higher bond-order sum on ties). */
@@ -733,6 +738,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
 
   const nextPositions = builder.atoms.map((a) => [...a.position] as Vec3)
   nextPositions[c] = centerPos
+  const treeBonds = layoutBonds(builder)
 
   // Move each ligand to its ideal VSEPR slot and rigidly translate its attached subtree
   for (const ligand of ligands) {
@@ -745,7 +751,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
     )
     const targetPos = add(centerPos, scale(orientedLigandDirs[slot], len))
     const shift = sub(targetPos, oldPos[ligand])
-    for (const member of collectSubtree(builder.bonds, ligand, c)) {
+    for (const member of collectSubtree(treeBonds, ligand, c)) {
       nextPositions[member] = add(oldPos[member], shift)
     }
   }
@@ -771,7 +777,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
       bondOrderBetween(builder.bonds, c, p),
     )
     const shift = sub(add(centerPos, scale(dir, len)), oldPos[p])
-    for (const member of collectSubtree(builder.bonds, p, c)) {
+    for (const member of collectSubtree(treeBonds, p, c)) {
       nextPositions[member] = add(oldPos[member], shift)
     }
   }
@@ -1093,7 +1099,7 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
     adj.set(i, [])
     ionicAdj.set(i, [])
   }
-  for (const b of builder.bonds) {
+  for (const b of layoutBonds(builder)) {
     fullAdj.get(b.a)?.push(b.b)
     fullAdj.get(b.b)?.push(b.a)
     const target = bondIsIonic(builder, b) ? ionicAdj : adj
@@ -1103,7 +1109,7 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
     bondOrderMap.set(`${b.b}:${b.a}`, b.order)
   }
 
-  const rings = findAllHeavyRings(builder.atoms, builder.bonds)
+  const rings = findAllHeavyRings(builder.atoms, covalentBonds(builder))
   if (rings.length > 0) {
     return clearCounterIons(snapCyclicMoleculeToVsepr(builder, rings, fullAdj, bondOrderMap))
   }
@@ -1325,7 +1331,7 @@ export function builderToStudyDef(builder: BuilderState): MoleculeDef {
   if (!suggestion) return base
   return {
     ...base,
-    name: `Custom ${base.formula}`,
+    name: base.name !== 'Custom molecule' ? base.name : `Custom ${base.formula}`,
     electronGeometry: suggestion.electronGeometry,
     molecularGeometry: suggestion.molecularGeometry,
     bondAngles: suggestion.idealAngles,

@@ -1054,13 +1054,21 @@ export class MoleculeScene {
 
     const fcByIndex = formalCharges(resolved)
 
-    // Ions in ball-and-stick: cations shrink, anions swell (≈ ionic vs covalent
-    // radii, e.g. Na⁺ ends up smaller than Cl⁻ / O²⁻).
+    // Monatomic ions in ball-and-stick: cations shrink, anions swell (≈ ionic vs
+    // covalent radii, e.g. Na⁺ ends up smaller than Cl⁻ / O²⁻). Atoms inside a
+    // polyatomic ion keep their size; the charge belongs to the whole ion.
+    const covalentAtoms = new Set<number>()
+    for (const bond of resolved.bonds) {
+      if (bond.ionic) continue
+      covalentAtoms.add(bond.a)
+      covalentAtoms.add(bond.b)
+    }
     const ionScale = new Map<number, number>()
     for (const bond of resolved.bonds) {
       if (!bond.ionic || bond.cation === null) continue
-      ionScale.set(bond.cation, 0.6)
-      ionScale.set(bond.cation === bond.a ? bond.b : bond.a, 1.6)
+      const anion = bond.cation === bond.a ? bond.b : bond.a
+      if (!covalentAtoms.has(bond.cation)) ionScale.set(bond.cation, 0.6)
+      if (!covalentAtoms.has(anion)) ionScale.set(anion, 1.6)
     }
 
     const atomColorByIndex: number[] = []

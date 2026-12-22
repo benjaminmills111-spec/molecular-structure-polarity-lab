@@ -7,13 +7,16 @@ import {
   addSubstituent,
   bondAtoms,
   bondRejectReason,
+  changeBondOrder,
+  completeIonicBonds,
   createEmptyBuilder,
   fillHydrogens,
+  ionChargeChangeReason,
   removeAtom,
   replaceAtom,
   resolveBuilder,
   setActiveCenter,
-  setBondOrder,
+  setAtomIonCharge,
   setCentralAtom,
   snapBondToTypical,
   type BuilderPaletteTarget,
@@ -175,7 +178,7 @@ function commitBuilder(
     ...extras,
     builderPast: [...state.builderPast.slice(-49), cloneBuilder(state.builder)],
     builderFuture: [],
-    builder: next,
+    builder: completeIonicBonds(next),
   }
   render()
 }
@@ -191,6 +194,30 @@ function applyBuilder(
     builder: next,
   }
   render()
+}
+
+/** Change a bond order (stripping H if needed) and keep the selection on the same atom/bond. */
+function commitBondOrder(bondIndex: number, order: 1 | 2 | 3): boolean {
+  const prev = state.builder
+  const { state: next, removed } = changeBondOrder(prev, bondIndex, order)
+  if (next === prev) return false
+  const mapAtom = (i: number | null): number | null =>
+    i === null || removed.includes(i) ? null : i - removed.filter((r) => r < i).length
+  let selectedBond: number | null = null
+  const oldBond = state.selectedBond !== null ? prev.bonds[state.selectedBond] : undefined
+  if (oldBond) {
+    const a = mapAtom(oldBond.a)
+    const b = mapAtom(oldBond.b)
+    const idx = next.bonds.findIndex(
+      (bd) => (bd.a === a && bd.b === b) || (bd.a === b && bd.b === a),
+    )
+    selectedBond = idx >= 0 ? idx : null
+  }
+  commitBuilder(next, {
+    selectedAtom: mapAtom(state.selectedAtom),
+    selectedBond,
+  })
+  return true
 }
 
 function undoBuilder() {
@@ -513,11 +540,7 @@ function syncBuilderPointer() {
           if (!bond) return
           for (let step = 1; step <= 2; step++) {
             const candidate = (((bond.order - 1 + step) % 3) + 1) as 1 | 2 | 3
-            const next = setBondOrder(state.builder, bondIndex, candidate)
-            if (next !== state.builder) {
-              commitBuilder(next)
-              return
-            }
+            if (commitBondOrder(bondIndex, candidate)) return
           }
         }
       : null
@@ -688,6 +711,26 @@ const refreshUi = bindControls(app, {
     }
     render()
   },
+  onBuilderIonCharge(charge) {
+    const element = state.builder.paletteElement
+    state = {
+      ...state,
+      builder: {
+        ...state.builder,
+        paletteIonCharge: { ...state.builder.paletteIonCharge, [element]: charge },
+      },
+    }
+    render()
+  },
+  onBuilderSetAtomCharge(atomIndex, charge) {
+    const reason = ionChargeChangeReason(state.builder, atomIndex, charge)
+    if (reason) {
+      showViewportToast(reason)
+      return
+    }
+    const next = setAtomIonCharge(state.builder, atomIndex, charge)
+    if (next !== state.builder) commitBuilder(next)
+  },
   onBuilderSetActiveCenter(atomIndex) {
     applyBuilder(setActiveCenter(state.builder, atomIndex), {
       selectedSide: 'A',
@@ -792,7 +835,12 @@ const refreshUi = bindControls(app, {
     if (!state.builder.atoms.length && !state.builder.bonds.length) return
     const empty = createEmptyBuilder()
     commitBuilder(
-      { ...empty, autoSelectAdded: state.builder.autoSelectAdded },
+      {
+        ...empty,
+        autoSelectAdded: state.builder.autoSelectAdded,
+        paletteElement: state.builder.paletteElement,
+        paletteIonCharge: state.builder.paletteIonCharge,
+      },
       {
         selectedSide: null,
         selectedAtom: null,
@@ -805,7 +853,7 @@ const refreshUi = bindControls(app, {
     commitBuilder(snapBondToTypical(state.builder, bondIndex))
   },
   onBuilderSetBondOrder(bondIndex, order) {
-    commitBuilder(setBondOrder(state.builder, bondIndex, order))
+    commitBondOrder(bondIndex, order)
   },
   onBuilderSnapVsepr() {
     commitBuilder(snapToVsepr(state.builder))
@@ -887,13 +935,13 @@ function handleAtomSelect(side: 'A' | 'B', index: number) {
         showViewportToast(reason)
         return
       }
-      // Keep the ring endpoint selected; stay in Bond mode only if needed.
-      const keepSelected = Math.min(from, index)
+      // Stripped H can shift indices; the new bond's `a` is the source atom.
+      const source = next.bonds[next.bonds.length - 1]?.a ?? from
       commitBuilder(
         { ...next, tool: 'substituent' },
         {
           selectedSide: 'A',
-          selectedAtom: Math.min(keepSelected, next.atoms.length - 1),
+          selectedAtom: Math.min(source, next.atoms.length - 1),
           selectedBond: null,
         },
       )
