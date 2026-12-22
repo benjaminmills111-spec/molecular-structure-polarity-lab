@@ -345,7 +345,7 @@ function customPolarityExplain(
   if (polarity.isIonic || !resolved.bonds.length) return polarity.verdict
   const formula = def.formula
   if (polarity.maxDeltaEN < 0.05) {
-    return `Every bond in ${formula} joins atoms of equal electronegativity, so electrons are shared equally — nonpolar.`
+    return `Every bond in ${formula} joins atoms of equal electronegativity, so electrons are shared equally and it’s nonpolar.`
   }
   let top = polarity.bondDipoles[0]
   for (const d of polarity.bondDipoles) if (d.deltaEN > top.deltaEN) top = d
@@ -362,7 +362,7 @@ function customPolarityExplain(
       ? `${geo.toLowerCase()} shape`
       : 'shape'
   return polarity.isPolar
-    ? `The ${bond} bonds in ${formula} don’t cancel in its ${shape}, leaving a net dipole — polar overall.`
+    ? `The ${bond} bonds in ${formula} don’t cancel in its ${shape}, leaving a net dipole, so it’s polar overall.`
     : `${formula} has ${bond} bonds, but they cancel out in its ${shape}, so it’s nonpolar overall.`
 }
 
@@ -1391,8 +1391,19 @@ export function bindControls(
         <section class="control-block">
           <h2>Study</h2>
           <div class="builder-history builder-history-study">
-            <button type="button" class="tool-btn builder-study-viz" data-builder-load-viz ${canLoad ? '' : 'disabled'}>
-              Visualizer
+            <button type="button" class="tool-btn builder-study-viz" data-builder-load-viz ${canLoad ? '' : 'disabled'}
+              title="Open your build in the Molecule Visualizer">
+              <span class="builder-study-viz-badge" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <line x1="12" y1="12" x2="5" y2="6" /><line x1="12" y1="12" x2="19" y2="6" /><line x1="12" y1="12" x2="12" y2="20" />
+                  <circle cx="12" cy="12" r="3.2" fill="currentColor" /><circle cx="5" cy="6" r="2" /><circle cx="19" cy="6" r="2" /><circle cx="12" cy="20" r="2" />
+                </svg>
+              </span>
+              <span class="builder-study-imf-text">
+                <span class="builder-study-imf-action">Open in Visualizer</span>
+                <span class="builder-study-imf-slot">${canLoad ? def.formula : 'Build a molecule first'}</span>
+              </span>
+              <span class="builder-study-viz-arrow" aria-hidden="true">→</span>
             </button>
             <button type="button" class="tool-btn builder-study-imf" data-builder-load-induced="A"
               title="${builderIonic ? IONIC_IMF_TITLE : `Load your build as Molecule A in the IMF Visualizer (currently ${imfLoadLabelA})`}"

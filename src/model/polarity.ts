@@ -29,11 +29,24 @@ export interface PolarityResult {
 }
 
 const POLAR_THRESHOLD = 0.25
+/** Net-dipole share of one lone pair (teaching units, vs ~0.55 × ΔEN per bond). */
+const LONE_PAIR_DIPOLE = 0.12
+/** Smallest net dipole drawn for a polar molecule (arrow hides at ≤ 0.2). */
+const MIN_POLAR_NET = 0.35
 
 export function computePolarity(resolved: ResolvedMolecule): PolarityResult {
   const bondDipoles: BondDipole[] = []
   let net: Vec3 = [0, 0, 0]
   let maxDeltaEN = 0
+  // Dipoles of the same kind (C–H, C=O, lone pairs on O, …) summed separately:
+  // symmetry cancels each kind on its own (CO₂, CH₄), so a kind that doesn't
+  // cancel means any overall cancellation is an accident of the teaching
+  // magnitudes (CH₃COOH), not symmetry.
+  const kindSums = new Map<string, Vec3>()
+  const addKind = (key: string, v: Vec3) => {
+    const s = kindSums.get(key) ?? [0, 0, 0]
+    kindSums.set(key, [s[0] + v[0], s[1] + v[1], s[2] + v[2]])
+  }
 
   for (const bond of resolved.bonds) {
     const atomA = resolved.atoms[bond.a]
@@ -85,27 +98,70 @@ export function computePolarity(resolved: ResolvedMolecule): PolarityResult {
     })
 
     net = [net[0] + vector[0], net[1] + vector[1], net[2] + vector[2]]
+    const pair = [atomA.element, atomB.element].sort().join('-')
+    addKind(`${pair}:${bond.order}`, vector)
   }
 
-  const netMagnitude = Math.hypot(...net)
+  // Lone pairs pile electron density on the side away from an atom's bonds
+  // (H₂O, NH₃, the O atoms of CH₃COOH); they cancel by symmetry in CO₂, BF₃, XeF₄.
+  // Skipped when every bond is nonpolar so Cl₂ / O₂ / N₂ stay nonpolar.
+  if (maxDeltaEN >= 0.05) {
+    for (const atom of resolved.atoms) {
+      if (atom.lonePairs <= 0) continue
+      const side: Vec3 = [0, 0, 0]
+      for (const bond of resolved.bonds) {
+        if (bond.ionic || (bond.a !== atom.index && bond.b !== atom.index)) continue
+        const other = resolved.atoms[bond.a === atom.index ? bond.b : bond.a]
+        const d: Vec3 = [
+          other.position[0] - atom.position[0],
+          other.position[1] - atom.position[1],
+          other.position[2] - atom.position[2],
+        ]
+        const len = Math.hypot(...d) || 1
+        side[0] -= d[0] / len
+        side[1] -= d[1] / len
+        side[2] -= d[2] / len
+      }
+      const len = Math.hypot(...side)
+      if (len < 0.1) continue
+      const scale = (LONE_PAIR_DIPOLE * atom.lonePairs) / len
+      const v: Vec3 = [side[0] * scale, side[1] * scale, side[2] * scale]
+      net = [net[0] + v[0], net[1] + v[1], net[2] + v[2]]
+      addKind(`lp:${atom.element}:${atom.lonePairs}`, v)
+    }
+  }
+
+  let strongestKind: Vec3 = [0, 0, 0]
+  for (const s of kindSums.values()) {
+    if (Math.hypot(...s) > Math.hypot(...strongestKind)) strongestKind = s
+  }
   const isIonic = resolved.bonds.some((b) => b.ionic)
-  const isPolar = !isIonic && netMagnitude > POLAR_THRESHOLD
+  const isPolar =
+    !isIonic &&
+    (Math.hypot(...net) > POLAR_THRESHOLD || Math.hypot(...strongestKind) > POLAR_THRESHOLD)
+  // Accidental near-cancellation: still show a readable net arrow.
+  if (isPolar && Math.hypot(...net) < MIN_POLAR_NET) {
+    const dir = Math.hypot(...net) > 0.05 ? net : strongestKind
+    const len = Math.hypot(...dir)
+    net = [(dir[0] / len) * MIN_POLAR_NET, (dir[1] / len) * MIN_POLAR_NET, (dir[2] / len) * MIN_POLAR_NET]
+  }
+  const netMagnitude = Math.hypot(...net)
 
   let verdict: string
   if (isIonic) {
     verdict =
-      'Ionic — electrons are transferred, not shared; the oppositely charged ions attract.'
+      'Ionic: electrons are transferred, not shared, and the oppositely charged ions attract.'
   } else if (resolved.bonds.length === 0) {
     verdict =
-      'Single atom — no permanent bond dipole; a nearby charge can still induce a temporary dipole.'
+      'Single atom, so there is no permanent bond dipole. A nearby charge can still induce a temporary dipole.'
   } else if (maxDeltaEN < 0.05) {
-    verdict = 'Nonpolar — atoms share electrons equally (ΔEN ≈ 0).'
+    verdict = 'Nonpolar: atoms share electrons equally (ΔEN ≈ 0).'
   } else if (!isPolar) {
     verdict =
-      'Nonpolar overall — polar bonds cancel because of the molecule’s shape.'
+      'Nonpolar overall: polar bonds cancel because of the molecule’s shape.'
   } else {
     verdict =
-      'Polar overall — bond dipoles do not cancel, so the molecule has a net dipole.'
+      'Polar overall: bond dipoles do not cancel, so the molecule has a net dipole.'
   }
 
   return {

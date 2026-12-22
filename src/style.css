@@ -1365,6 +1365,73 @@ select {
   grid-column: 1 / -1;
 }
 
+.tool-btn.builder-study-viz {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 8px 10px;
+  text-align: left;
+  line-height: 1.15;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--accent) 14%, transparent),
+    color-mix(in srgb, var(--accent) 3%, transparent) 70%
+  );
+}
+
+.tool-btn.builder-study-viz:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--accent) 22%, transparent),
+    color-mix(in srgb, var(--accent) 6%, transparent) 70%
+  );
+  box-shadow: 0 0 14px rgba(25, 199, 171, 0.18);
+}
+
+.tool-btn.builder-study-viz:disabled {
+  border-color: #2e4f60;
+  background: linear-gradient(180deg, #1d3440 0%, #162832 100%);
+}
+
+.builder-study-viz-badge {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.builder-study-viz:hover:not(:disabled) .builder-study-viz-badge {
+  background: var(--accent);
+  color: #07201c;
+  box-shadow: 0 0 10px rgba(25, 199, 171, 0.45);
+}
+
+.builder-study-viz .builder-study-imf-text {
+  flex: 1;
+}
+
+.builder-study-viz-arrow {
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 0.95rem;
+  opacity: 0.7;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.builder-study-viz:hover:not(:disabled) .builder-study-viz-arrow {
+  transform: translateX(3px);
+  opacity: 1;
+}
+
 .builder-study-imf {
   display: flex;
   align-items: center;

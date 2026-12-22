@@ -1479,6 +1479,40 @@ export class MoleculeScene {
     }
   }
 
+  /**
+   * Closest point to `p` on the ball-and-stick skeleton (atom centers and bond
+   * segments), so an off-molecule centroid still lands on an atom or bond.
+   */
+  private nearestOnSkeleton(resolved: ResolvedMolecule, p: Vec3): Vec3 {
+    let best: Vec3 = resolved.atoms[0]?.position ?? p
+    let bestD = Infinity
+    const consider = (q: Vec3) => {
+      const d = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2])
+      if (d < bestD) {
+        bestD = d
+        best = q
+      }
+    }
+    for (const atom of resolved.atoms) consider(atom.position)
+    for (const bond of resolved.bonds) {
+      const a = resolved.atoms[bond.a]?.position
+      const b = resolved.atoms[bond.b]?.position
+      if (!a || !b) continue
+      const ab: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+      const lenSq = ab[0] ** 2 + ab[1] ** 2 + ab[2] ** 2
+      if (lenSq < 1e-8) continue
+      const t = Math.min(
+        1,
+        Math.max(
+          0,
+          ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1] + (p[2] - a[2]) * ab[2]) / lenSq,
+        ),
+      )
+      consider([a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t])
+    }
+    return best
+  }
+
   /** Dipole origin in molecule-local Å (matches atom / measure conventions). */
   private dipoleCenterLocal(resolved: ResolvedMolecule): Vec3 {
     const isCustom =
@@ -1496,7 +1530,7 @@ export class MoleculeScene {
         cz += atom.position[2]
       }
       const nAt = Math.max(1, resolved.atoms.length)
-      return [cx / nAt, cy / nAt, cz / nAt]
+      return this.nearestOnSkeleton(resolved, [cx / nAt, cy / nAt, cz / nAt])
     }
     if (isNonpolarDiatomic) {
       return midpoint(resolved.atoms[0].position, resolved.atoms[1].position)

@@ -109,7 +109,7 @@ export const MOLECULES: MoleculeDef[] = [
       { element: 'H', position: [0.37, 0, 0], lonePairs: 0 },
     ],
     bonds: [{ a: 0, b: 1, order: 1 }],
-    notes: 'Equal sharing of electrons — a classic nonpolar covalent bond.',
+    notes: 'Equal sharing of electrons makes this a classic nonpolar covalent bond.',
   },
   {
     id: 'cl2',
@@ -177,7 +177,7 @@ export const MOLECULES: MoleculeDef[] = [
       { element: 'F', position: [0.28, 0, 0], lonePairs: 3 },
     ],
     bonds: [{ a: 0, b: 1, order: 1 }],
-    notes: 'Fluorine is the most electronegative element — a strongly polar bond.',
+    notes: 'Fluorine is the most electronegative element, so the bond is strongly polar.',
   },
   {
     id: 'co2',
@@ -242,7 +242,7 @@ export const MOLECULES: MoleculeDef[] = [
       { a: 0, b: 2, order: 1 },
       { a: 0, b: 3, order: 1 },
     ],
-    notes: 'Three identical polar bonds cancel in a flat triangle — nonpolar molecule.',
+    notes: 'Three identical polar bonds cancel in a flat triangle, so the molecule is nonpolar.',
   },
   {
     id: 'ch4',
@@ -266,7 +266,7 @@ export const MOLECULES: MoleculeDef[] = [
       { a: 0, b: 3, order: 1 },
       { a: 0, b: 4, order: 1 },
     ],
-    notes: 'Four identical C–H bonds cancel in a tetrahedron — methane is nonpolar.',
+    notes: 'Four identical C–H bonds cancel in a tetrahedron, so methane is nonpolar.',
   },
   {
     id: 'nh3',
@@ -402,7 +402,7 @@ export const MOLECULES: MoleculeDef[] = [
       { a: 0, b: 5, order: 1 },
       { a: 0, b: 6, order: 1 },
     ],
-    notes: 'Six identical bonds cancel in an octahedron — SF₆ is nonpolar.',
+    notes: 'Six identical bonds cancel in an octahedron, so SF₆ is nonpolar.',
   },
 ]
 
