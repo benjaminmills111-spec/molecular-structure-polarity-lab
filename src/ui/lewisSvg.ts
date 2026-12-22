@@ -1,6 +1,6 @@
 import type { ResolvedMolecule } from '../model/geometry'
 import { formatFormalCharge } from '../model/formalCharge'
-import { ionFragments } from '../model/ionic'
+import { ionFragments, type IonFragment } from '../model/ionic'
 import {
   findAllHeavyRings,
   placeAllHeavyRings,
@@ -25,6 +25,45 @@ const MIN_SIBLING_SEP = 52
 const MIN_H_SEP = 44
 /** Slightly shorter than heavy bonds — keeps methyl/methylene fans tidy. */
 const H_BOND = 56
+/** How far an H label must sit from any other drawn bond line. */
+const H_ON_BOND_CLEAR = 22
+/** How far an H's own bond line must pass from any other atom label. */
+const H_LINE_CLEAR = 18
+/** Crowded-H search: angle step, steps each way, and 10-unit stretches tried. */
+const H_SWING_STEP = (6 * Math.PI) / 180
+const H_SWING_STEPS = 30
+const H_STRETCH_STEPS = 4
+/** Smallest angle between an H and the parent's other bonds. */
+const H_MIN_FAN = (28 * Math.PI) / 180
+/** Crowded-H relaxation: push radii from atoms / bond lines, step, H reach range. */
+const H_RELAX_ATOM = 46
+const H_RELAX_BOND = 24
+const H_RELAX_STEP = 0.3
+const H_RELAX_ITERS = 160
+const H_RELAX_MIN_R = 44
+const H_RELAX_MAX_R = 78
+
+/** Distance from `p` to the segment a–b. */
+function segmentPointDist(p: Pt, a: Pt, b: Pt): number {
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const len2 = dx * dx + dy * dy
+  const t = len2 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0
+  return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
+}
+
+/** True when segments a–b and c–d properly cross. */
+function segmentsCross(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
+  const side = (p: Pt, q: Pt, r: Pt) =>
+    Math.sign((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x))
+  return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0
+}
+
+/** Unsigned angle between two directions, 0…π. */
+function angleGap(a: number, b: number): number {
+  const d = Math.abs(normAngle(a) - normAngle(b))
+  return d > Math.PI ? Math.PI * 2 - d : d
+}
 
 function deg(d: number): number {
   return (d * Math.PI) / 180
@@ -99,10 +138,49 @@ const LP_DOT_SEP = 3.2
 const LP_DOT_R = 2.2
 const FC_BASE_DIST = 15.5
 const FC_PAD = 9
-/** Extra separation pushed between ions so their brackets don't collide. */
-const IONIC_GAP = 26
+/** Space between neighboring ions written side by side. */
+const ION_ROW_GAP = 16
 /** Bracket clearance around an ion's atoms (clears lone-pair dots). */
 const BRACKET_PAD = 25
+/** Room right of a bracket for its charge superscript. */
+const BRACKET_CHARGE_ROOM = 20
+/** Half-width of a bare (unbracketed) ion label, and room for its charge. */
+const BARE_ION_LEFT = 14
+const BARE_ION_RIGHT = 32
+
+/** Monatomic cations read as Na⁺ with no brackets; every other ion gets [ ]. */
+function ionIsBracketed(frag: IonFragment): boolean {
+  return !(frag.atoms.length === 1 && frag.role !== 'anion')
+}
+
+/**
+ * Write the ions side by side, cations first (Na⁺ [CH₃COO]⁻), each keeping its
+ * own drawn shape and vertically centered, with room for brackets and charges
+ * so a counter-ion never sits inside another ion's brackets.
+ */
+function layoutIonsInRow(fragments: IonFragment[], pos: Map<number, Pt>) {
+  const order = { cation: 0, neutral: 1, anion: 2 } as const
+  const sorted = fragments
+    .map((frag, i) => ({ frag, i }))
+    .sort((a, b) => order[a.frag.role] - order[b.frag.role] || a.i - b.i)
+  let cursor = 0
+  for (const { frag } of sorted) {
+    const pts = frag.atoms.map((i) => pos.get(i)).filter((p): p is Pt => !!p)
+    if (!pts.length) continue
+    const minX = Math.min(...pts.map((p) => p.x))
+    const maxX = Math.max(...pts.map((p) => p.x))
+    const midY = (Math.min(...pts.map((p) => p.y)) + Math.max(...pts.map((p) => p.y))) / 2
+    const bracketed = ionIsBracketed(frag)
+    const padL = bracketed ? BRACKET_PAD : BARE_ION_LEFT
+    const padR = bracketed ? BRACKET_PAD + BRACKET_CHARGE_ROOM : BARE_ION_RIGHT
+    const dx = cursor + padL - minX
+    for (const i of frag.atoms) {
+      const p = pos.get(i)
+      if (p) pos.set(i, { x: p.x + dx, y: p.y - midY })
+    }
+    cursor += padL + (maxX - minX) + padR + ION_ROW_GAP
+  }
+}
 
 function formalChargeDistance(lonePairDirs: number[]): number {
   if (!lonePairDirs.length) return FC_BASE_DIST
@@ -289,10 +367,25 @@ function placeHydrogens(
 
   const atomByIndex = new Map(atoms.map((a) => [a.index, a]))
   const centroid = ringSet.size ? ringCentroid(pos, ringSet) : null
+  /**
+   * True when an H at `pt` (bonded to `parent`) would crowd an atom, sit on a
+   * drawn bond, run its own bond over an atom, or cross another bond.
+   */
   const overlaps = (pt: Pt, parent: number, ignore: Set<number>) => {
+    const pp = pos.get(parent)!
     for (const [idx, q] of pos) {
       if (idx === parent || ignore.has(idx)) continue
       if (Math.hypot(pt.x - q.x, pt.y - q.y) < MIN_H_SEP) return true
+      if (segmentPointDist(q, pp, pt) < H_LINE_CLEAR) return true
+    }
+    for (const b of bonds) {
+      if (b.ionic || b.a === parent || b.b === parent) continue
+      if (ignore.has(b.a) || ignore.has(b.b)) continue
+      const pa = pos.get(b.a)
+      const pb = pos.get(b.b)
+      if (!pa || !pb) continue
+      if (segmentPointDist(pt, pa, pb) < H_ON_BOND_CLEAR) return true
+      if (segmentsCross(pp, pt, pa, pb)) return true
     }
     return false
   }
@@ -326,41 +419,41 @@ function placeHydrogens(
         )
     const reach = Math.max(H_BOND, radiusForAngles([...occupied, ...hAngles]))
     const placedH = new Set<number>()
+    const usedAngles = [...occupied]
 
     hydrogens.forEach((hIdx, i) => {
-      let ang = hAngles[i] ?? i * ((Math.PI * 2) / hydrogens.length)
-      let r = reach
-      let pt = { x: pp.x + Math.cos(ang) * r, y: pp.y + Math.sin(ang) * r }
+      const ideal = hAngles[i] ?? i * ((Math.PI * 2) / hydrogens.length)
+      const at = (a: number, r: number): Pt => ({
+        x: pp.x + Math.cos(a) * r,
+        y: pp.y + Math.sin(a) * r,
+      })
+      let ang = ideal
+      let pt = at(ang, reach)
 
       if (overlaps(pt, parent, placedH)) {
-        // Prefer rotating within the exterior; avoid stretching into the ring.
-        const tryAngles = [
-          ang,
-          ang - deg(12),
-          ang + deg(12),
-          ang - deg(22),
-          ang + deg(22),
-          ang - deg(34),
-          ang + deg(34),
-        ]
-        let resolved = false
-        for (const a of tryAngles) {
-          if (onRing && centroid && isTowardCentroid(a, pp, centroid)) continue
-          const cand = {
-            x: pp.x + Math.cos(a) * r,
-            y: pp.y + Math.sin(a) * r,
-          }
-          if (!overlaps(cand, parent, placedH)) {
-            ang = a
-            pt = cand
-            resolved = true
-            break
+        // Swing toward the closest open direction (staying off the parent's own
+        // bonds and out of a ring), stretching a little only when needed.
+        let best: { a: number; r: number; cost: number } | null = null
+        for (let k = 1; k <= H_SWING_STEPS; k++) {
+          for (const a of [ideal - k * H_SWING_STEP, ideal + k * H_SWING_STEP]) {
+            if (onRing && centroid && isTowardCentroid(a, pp, centroid)) continue
+            if (usedAngles.some((u) => angleGap(a, u) < H_MIN_FAN)) continue
+            for (let s = 0; s < H_STRETCH_STEPS; s++) {
+              const cost = k + s * 2.5
+              if (best && cost >= best.cost) break
+              if (!overlaps(at(a, reach + s * 10), parent, placedH)) {
+                best = { a, r: reach + s * 10, cost }
+                break
+              }
+            }
           }
         }
-        if (!resolved) {
-          for (let step = 0; step < 4; step++) {
-            r += 10
-            pt = { x: pp.x + Math.cos(ang) * r, y: pp.y + Math.sin(ang) * r }
+        if (best) {
+          ang = best.a
+          pt = at(best.a, best.r)
+        } else {
+          for (let s = 1; s < H_STRETCH_STEPS; s++) {
+            pt = at(ang, reach + s * 10)
             if (!overlaps(pt, parent, placedH)) break
           }
         }
@@ -368,7 +461,111 @@ function placeHydrogens(
 
       pos.set(hIdx, pt)
       placedH.add(hIdx)
+      usedAngles.push(ang)
     })
+  }
+
+  relaxHydrogens(bonds, pos, byParent)
+}
+
+/**
+ * Nudge crowded hydrogens apart: each H is pushed off nearby atoms and drawn
+ * bond lines (its parent's other bonds included, which fans it open), then
+ * kept within a short reach of its parent. Uncrowded H never move.
+ */
+function relaxHydrogens(
+  bonds: ResolvedMolecule['bonds'],
+  pos: Map<number, Pt>,
+  byParent: Map<number, number[]>,
+): void {
+  const parentOf = new Map<number, number>()
+  for (const [parent, hs] of byParent) for (const h of hs) parentOf.set(h, parent)
+  if (!parentOf.size) return
+  const segments = bonds.filter((b) => !b.ionic && pos.has(b.a) && pos.has(b.b))
+
+  for (let iter = 0; iter < H_RELAX_ITERS; iter++) {
+    let moved = false
+    for (const [h, parent] of parentOf) {
+      const p = pos.get(h)!
+      const pp = pos.get(parent)!
+      let fx = 0
+      let fy = 0
+      for (const [idx, q] of pos) {
+        if (idx === h || idx === parent) continue
+        const d = Math.hypot(p.x - q.x, p.y - q.y) || 0.01
+        if (d < H_RELAX_ATOM) {
+          fx += ((p.x - q.x) / d) * (H_RELAX_ATOM - d)
+          fy += ((p.y - q.y) / d) * (H_RELAX_ATOM - d)
+        }
+      }
+      for (const b of segments) {
+        if (b.a === h || b.b === h) continue
+        const a = pos.get(b.a)!
+        const c = pos.get(b.b)!
+        const dx = c.x - a.x
+        const dy = c.y - a.y
+        const len2 = dx * dx + dy * dy || 1
+        const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2))
+        const nx = a.x + dx * t
+        const ny = a.y + dy * t
+        const d = Math.hypot(p.x - nx, p.y - ny) || 0.01
+        if (d < H_RELAX_BOND) {
+          fx += ((p.x - nx) / d) * (H_RELAX_BOND - d)
+          fy += ((p.y - ny) / d) * (H_RELAX_BOND - d)
+        }
+      }
+      if (Math.abs(fx) + Math.abs(fy) < 0.05) continue
+      moved = true
+      let x = p.x + fx * H_RELAX_STEP
+      let y = p.y + fy * H_RELAX_STEP
+      const r = Math.hypot(x - pp.x, y - pp.y) || 1
+      const clamped = Math.max(H_RELAX_MIN_R, Math.min(H_RELAX_MAX_R, r))
+      x = pp.x + ((x - pp.x) / r) * clamped
+      y = pp.y + ((y - pp.y) / r) * clamped
+      pos.set(h, { x, y })
+    }
+    if (!moved) break
+  }
+
+  // Any H bond still crossing another bond moves to the roomiest non-crossing
+  // spot around its parent, preferring small turns.
+  const crosses = (h: number, at: Pt, pp: Pt) =>
+    segments.some((b) => {
+      const parent = parentOf.get(h)
+      if (b.a === h || b.b === h || b.a === parent || b.b === parent) return false
+      return segmentsCross(pp, at, pos.get(b.a)!, pos.get(b.b)!)
+    })
+  const room = (h: number, at: Pt, pp: Pt) => {
+    let worst = Infinity
+    const parent = parentOf.get(h)
+    for (const [idx, q] of pos) {
+      if (idx === h || idx === parent) continue
+      worst = Math.min(worst, Math.hypot(at.x - q.x, at.y - q.y) / H_RELAX_ATOM)
+      worst = Math.min(worst, segmentPointDist(q, pp, at) / H_LINE_CLEAR)
+    }
+    for (const b of segments) {
+      if (b.a === h || b.b === h) continue
+      worst = Math.min(worst, segmentPointDist(at, pos.get(b.a)!, pos.get(b.b)!) / H_RELAX_BOND)
+    }
+    return Math.min(worst, 1)
+  }
+  for (const [h, parent] of parentOf) {
+    const pp = pos.get(parent)!
+    const p = pos.get(h)!
+    if (!crosses(h, p, pp)) continue
+    const home = Math.atan2(p.y - pp.y, p.x - pp.x)
+    let best: { at: Pt; score: number } | null = null
+    for (let k = 1; k <= 30; k++) {
+      for (const a of [home - k * H_SWING_STEP, home + k * H_SWING_STEP]) {
+        for (const r of [H_BOND, H_RELAX_MIN_R, H_RELAX_MAX_R]) {
+          const at = { x: pp.x + Math.cos(a) * r, y: pp.y + Math.sin(a) * r }
+          if (crosses(h, at, pp)) continue
+          const score = room(h, at, pp) - k * 0.01
+          if (!best || score > best.score) best = { at, score }
+        }
+      }
+    }
+    if (best) pos.set(h, best.at)
   }
 }
 
@@ -637,24 +834,13 @@ function layoutTree(
   }
 }
 
-/**
- * Renders a crisp, dark-HUD 2D Lewis structure SVG for any ResolvedMolecule.
- * Pass `formalChargeByIndex` (atom.index → FC) to show nonzero superscripts.
- */
-export function renderLewisSvg(
-  resolved: ResolvedMolecule,
-  selectedAtomIndex: number | null = null,
-  formalChargeByIndex: number[] | null = null,
-): string {
-  const { atoms, bonds, def } = resolved
-  if (atoms.length === 0) {
-    return `<div class="lewis-empty">Add a central atom to see its Lewis structure.</div>`
-  }
-
-  const pos = new Map<number, Pt>()
-  let svgW = W
-  let svgH = H
-
+/** Lay out one species (a whole molecule, or a single ion of a salt) into `pos`. */
+function layoutSpecies(
+  atoms: ResolvedMolecule['atoms'],
+  bonds: ResolvedMolecule['bonds'],
+  pos: Map<number, Pt>,
+) {
+  if (!atoms.length) return
   // Stable root: highest heavy degree, prefer non-H, then lowest index
   const heavyAtoms = atoms.filter((a) => !isHydrogen(a.element))
   const degree = new Map<number, number>()
@@ -696,7 +882,6 @@ export function renderLewisSvg(
   } else if (heavyRings.length > 0) {
     layoutCyclic(atoms, bonds, heavyRings, pos)
     placeHydrogens(atoms, bonds, pos, ringAtomSet(heavyRings))
-    ;({ svgW, svgH } = fitPositions(pos))
   } else {
     const heavySet = new Set(heavyAtoms.map((a) => a.index))
     const heavyBonds = bonds.filter((b) => heavySet.has(b.a) && heavySet.has(b.b))
@@ -719,47 +904,56 @@ export function renderLewisSvg(
         })
       }
       placeHydrogens(atoms, bonds, pos)
-      ;({ svgW, svgH } = fitPositions(pos))
     } else {
       layoutTree(atoms, bonds, centerIdx, pos)
       placeHydrogens(atoms, bonds, pos)
-      ;({ svgW, svgH } = fitPositions(pos))
     }
   }
+}
 
-  // Ionic compounds: split into ions (pieces joined by covalent bonds) and
-  // nudge them apart so each can sit in its own [ ]ⁿ± bracket.
+/**
+ * Renders a crisp, dark-HUD 2D Lewis structure SVG for any ResolvedMolecule.
+ * Pass `formalChargeByIndex` (atom.index → FC) to show nonzero superscripts.
+ */
+export function renderLewisSvg(
+  resolved: ResolvedMolecule,
+  selectedAtomIndex: number | null = null,
+  formalChargeByIndex: number[] | null = null,
+): string {
+  const { atoms, bonds, def } = resolved
+  if (atoms.length === 0) {
+    return `<div class="lewis-empty">Add a central atom to see its Lewis structure.</div>`
+  }
+
+  const pos = new Map<number, Pt>()
+  let svgW = W
+  let svgH = H
+
+  const maxIdx = atoms.reduce((m, a) => Math.max(m, a.index), 0)
+  const denseAtoms = Array.from({ length: maxIdx + 1 }, () => ({ element: 'H' }))
+  for (const a of atoms) denseAtoms[a.index] = { element: a.element }
+
+  // Ionic compounds: lay out each ion on its own, then write them side by side
+  // so each sits in its own [ ]ⁿ± bracket.
   const ionicBonds = bonds.filter((b) => b.ionic)
   const fragments = ionicBonds.length ? ionFragments(denseAtoms, bonds) : []
   const fragmentOf = new Map<number, number>()
   fragments.forEach((f, fi) => f.atoms.forEach((i) => fragmentOf.set(i, fi)))
-  if (ionicBonds.length) {
-    for (const b of ionicBonds) {
-      const fa = fragmentOf.get(b.a)
-      const fb = fragmentOf.get(b.b)
-      if (fa === undefined || fb === undefined || fa === fb) continue
-      const rootA = fragments[fa].atoms.includes(centerIdx)
-      const rootB = fragments[fb].atoms.includes(centerIdx)
-      const moveB = rootA
-        ? true
-        : rootB
-          ? false
-          : fragments[fb].atoms.length <= fragments[fa].atoms.length
-      const [from, to, movedFrag] = moveB ? [b.a, b.b, fb] : [b.b, b.a, fa]
-      const pFrom = pos.get(from)
-      const pTo = pos.get(to)
-      if (!pFrom || !pTo) continue
-      const len = Math.hypot(pTo.x - pFrom.x, pTo.y - pFrom.y) || 1
-      const ux = (pTo.x - pFrom.x) / len
-      const uy = (pTo.y - pFrom.y) / len
-      for (const i of fragments[movedFrag].atoms) {
-        const p = pos.get(i)
-        if (p) pos.set(i, { x: p.x + ux * IONIC_GAP, y: p.y + uy * IONIC_GAP })
-      }
+  if (fragments.length > 1) {
+    for (const frag of fragments) {
+      const members = new Set(frag.atoms)
+      layoutSpecies(
+        atoms.filter((a) => members.has(a.index)),
+        bonds.filter((b) => !b.ionic && members.has(b.a) && members.has(b.b)),
+        pos,
+      )
     }
+    layoutIonsInRow(fragments, pos)
     ;({ svgW, svgH } = fitPositions(pos, 56))
+  } else {
+    layoutSpecies(atoms, bonds, pos)
+    ;({ svgW, svgH } = fitPositions(pos))
   }
-
   const bondLines: string[] = []
   for (const b of bonds) {
     if (b.ionic) continue
@@ -848,10 +1042,17 @@ export function renderLewisSvg(
       fi !== undefined && fragments[fi].atoms.length === 1 && fragments[fi].role === 'anion'
     if (fc !== 0 && !bracketsOwnCharge) {
       const label = formatFormalCharge(fc)
+      const cls = fc > 0 ? 'fc-pos' : 'fc-neg'
+      if (fi !== undefined && !ionIsBracketed(fragments[fi])) {
+        // Bare ion (Na⁺, Mg²⁺): superscript just right of the symbol.
+        fcMarks.push(
+          `<text class="lewis-fc ${cls}" x="${(p.x + 4 + 4 * atom.element.length).toFixed(1)}" y="${(p.y - 9).toFixed(1)}" text-anchor="start" dominant-baseline="central">${escapeXml(label)}</text>`,
+        )
+        continue
+      }
       const d = formalChargeDistance(lpDirsByAtom.get(atom.index) ?? [])
       const cx = p.x + Math.cos(FORMAL_CHARGE_ANGLE) * d
       const cy = p.y + Math.sin(FORMAL_CHARGE_ANGLE) * d
-      const cls = fc > 0 ? 'fc-pos' : 'fc-neg'
       fcMarks.push(
         `<text class="lewis-fc ${cls}" x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${escapeXml(label)}</text>`,
       )
@@ -860,8 +1061,7 @@ export function renderLewisSvg(
 
   const ionBrackets: string[] = []
   for (const frag of fragments) {
-    // Monatomic cations read as Na⁺ with no brackets.
-    if (frag.atoms.length === 1 && frag.role !== 'anion') continue
+    if (!ionIsBracketed(frag)) continue
     const pts = frag.atoms.map((i) => pos.get(i)).filter((p): p is Pt => !!p)
     if (!pts.length) continue
     const x0 = Math.min(...pts.map((p) => p.x)) - BRACKET_PAD

@@ -1382,8 +1382,12 @@ export function bindControls(
 
         <section class="control-block">
           <h2>VSEPR</h2>
-          <button type="button" class="primary-btn" data-builder-snap-whole-vsepr
+          <button type="button" class="primary-btn vsepr-snap-btn" data-builder-snap-whole-vsepr
             ${state.builder.atoms.length >= 2 ? '' : 'disabled'}>
+            <svg class="vsepr-snap-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 13 L12 4 M12 13 L4.5 17.5 M12 13 L19.5 17.5" />
+              <circle cx="12" cy="13" r="3" fill="currentColor" stroke="none" />
+            </svg>
             Snap molecule to VSEPR
           </button>
         </section>

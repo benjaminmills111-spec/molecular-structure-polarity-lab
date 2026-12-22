@@ -234,6 +234,9 @@ body {
   position: absolute;
   left: 12px;
   bottom: 12px;
+  /* Stop short of the 72px scale ruler on the right (wraps instead). */
+  max-width: calc(100% - 12px - 72px - 10px);
+  box-sizing: border-box;
   z-index: 3;
   font-size: 0.78rem;
   font-weight: 500;
@@ -1580,6 +1583,16 @@ select {
   box-shadow: 0 0 0 var(--accent-strong);
 }
 
+.primary-btn.vsepr-snap-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.vsepr-snap-icon {
+  flex-shrink: 0;
+}
 .builder-insight {
   margin: 12px 0 4px;
 }
@@ -1784,7 +1797,6 @@ select {
 
   .viewport-hint {
     font-size: 0.7rem;
-    max-width: calc(100% - 24px);
   }
 }
 

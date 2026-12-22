@@ -1,4 +1,4 @@
-import { defaultBondLength } from '../data/elements'
+import { defaultBondLength, ELEMENTS } from '../data/elements'
 import type { MoleculeDef, Vec3 } from '../data/molecules'
 import {
   builderToDef,
@@ -7,7 +7,7 @@ import {
   type BuilderState,
 } from './builder'
 import type { ResolvedMolecule } from './geometry'
-import { isIonicBond } from './ionic'
+import { ionicCation, isIonicBond } from './ionic'
 import {
   findAllHeavyRings,
   placeAllHeavyRings,
@@ -123,6 +123,152 @@ function ionicPartnerDirs(
     bonds.push(dir)
   }
   return out
+}
+
+/** Gap (Å) kept between a counter-ion's drawn ball and any other atom's ball. */
+const ION_SURFACE_GAP = 0.9
+/** Ionic-distance stretches tried when no direction clears at the snapped distance. */
+const ION_REACH = [1, 1.15, 1.3, 1.5, 1.75, 2, 2.4]
+
+/** Evenly spread unit vectors (Fibonacci sphere). */
+function sphereDirs(count: number): Vec3[] {
+  const out: Vec3[] = []
+  const golden = Math.PI * (3 - Math.sqrt(5))
+  for (let i = 0; i < count; i++) {
+    const y = 1 - (2 * (i + 0.5)) / count
+    const r = Math.sqrt(1 - y * y)
+    out.push([Math.cos(golden * i) * r, y, Math.sin(golden * i) * r])
+  }
+  return out
+}
+
+const ION_SEARCH_DIRS = sphereDirs(240)
+
+/**
+ * Counter-ions (the smaller covalent fragment on an ionic bond) that land on
+ * or against another atom swing around their partner, reaching farther out if
+ * needed, until they and the ionic line clear every other atom. Lone-pair
+ * lobes are avoided when possible.
+ */
+function clearCounterIons(builder: BuilderState): BuilderState {
+  const n = builder.atoms.length
+  const ionic = new Set(builder.bonds.filter((b) => bondIsIonic(builder, b)))
+  if (!ionic.size) return builder
+
+  const comp = new Array<number>(n).fill(-1)
+  let compCount = 0
+  for (let i = 0; i < n; i++) {
+    if (comp[i] >= 0) continue
+    comp[i] = compCount
+    const stack = [i]
+    while (stack.length) {
+      const u = stack.pop()!
+      for (const b of builder.bonds) {
+        if (ionic.has(b)) continue
+        const v = b.a === u ? b.b : b.b === u ? b.a : -1
+        if (v >= 0 && comp[v] < 0) {
+          comp[v] = compCount
+          stack.push(v)
+        }
+      }
+    }
+    compCount++
+  }
+  const size = new Array<number>(compCount).fill(0)
+  for (const c of comp) size[c]++
+  const ionicCount = new Array<number>(compCount).fill(0)
+  for (const b of ionic) {
+    ionicCount[comp[b.a]]++
+    ionicCount[comp[b.b]]++
+  }
+
+  // Ball-and-stick ball radii as drawn (cations shrink 0.6×, anions swell 1.6×).
+  const ionScale = new Map<number, number>()
+  for (const b of ionic) {
+    const cation = ionicCation(builder.atoms, builder.bonds, b)
+    if (cation === null) continue
+    ionScale.set(cation, 0.6)
+    ionScale.set(cation === b.a ? b.b : b.a, 1.6)
+  }
+  const ball = (i: number) =>
+    Math.max(0.18, (ELEMENTS[builder.atoms[i].element]?.radius ?? 0.5) * 0.55) *
+    (ionScale.get(i) ?? 1)
+
+  const pos = builder.atoms.map((a) => [...a.position] as Vec3)
+  let moved = false
+
+  for (const b of ionic) {
+    const ca = comp[b.a]
+    const cb = comp[b.b]
+    if (ca === cb) continue
+    const moveA = size[ca] !== size[cb] ? size[ca] < size[cb] : ionicCount[ca] <= ionicCount[cb]
+    const ion = moveA ? b.a : b.b
+    const anchor = moveA ? b.b : b.a
+    if (ionicCount[comp[ion]] !== 1) continue
+
+    const frag: number[] = []
+    const others: number[] = []
+    for (let i = 0; i < n; i++) (comp[i] === comp[ion] ? frag : others).push(i)
+    const offsets = frag.map((i) => sub(pos[i], pos[ion]))
+    const toIon = sub(pos[ion], pos[anchor])
+    const curLen = Math.hypot(toIon[0], toIon[1], toIon[2])
+    const baseLen = Math.max(
+      curLen,
+      defaultBondLength(builder.atoms[anchor].element, builder.atoms[ion].element, b.order),
+    )
+    const home: Vec3 = curLen > 1e-6 ? normalize(toIon) : [1, 0, 0]
+    const lps = (builder.atoms[anchor].lonePairDirs ?? []).map((d) => normalize(d))
+
+    const clears = (dir: Vec3, len: number): boolean => {
+      const at = add(pos[anchor], scale(dir, len))
+      for (const o of others) {
+        if (o !== anchor) {
+          const t = Math.min(len, Math.max(0, dot(sub(pos[o], pos[anchor]), dir)))
+          const foot = add(pos[anchor], scale(dir, t))
+          const off = sub(pos[o], foot)
+          if (Math.hypot(off[0], off[1], off[2]) < ball(o) + 0.2) return false
+        }
+        for (let k = 0; k < frag.length; k++) {
+          if (o === anchor && frag[k] === ion) continue
+          const d = sub(add(at, offsets[k]), pos[o])
+          if (Math.hypot(d[0], d[1], d[2]) < ball(frag[k]) + ball(o) + ION_SURFACE_GAP) {
+            return false
+          }
+        }
+      }
+      return true
+    }
+    if (curLen > 1e-6 && clears(home, curLen)) continue
+
+    let best: { dir: Vec3; len: number } | null = null
+    for (const reach of ION_REACH) {
+      const len = baseLen * reach
+      let bestScore = -Infinity
+      for (const dir of [home, ...ION_SEARCH_DIRS]) {
+        if (!clears(dir, len)) continue
+        const lpHit = lps.length ? Math.max(...lps.map((l) => dot(dir, l))) : -1
+        const score = dot(dir, home) - 2 * Math.max(0, lpHit - 0.85)
+        if (score > bestScore) {
+          bestScore = score
+          best = { dir, len }
+        }
+      }
+      if (best) break
+    }
+    if (!best) continue
+    const at = add(pos[anchor], scale(best.dir, best.len))
+    frag.forEach((i, k) => {
+      pos[i] = add(at, offsets[k])
+    })
+    moved = true
+  }
+
+  if (!moved) return builder
+  const origin = pos[builder.centralAtom] ?? ([0, 0, 0] as Vec3)
+  return {
+    ...builder,
+    atoms: builder.atoms.map((a, i) => ({ ...a, position: sub(pos[i], origin) })),
+  }
 }
 
 /** Atom with the most bonds (prefer non-H, then higher bond-order sum on ties). */
@@ -646,7 +792,7 @@ export function snapToVsepr(builder: BuilderState): BuilderState {
     }
   })
 
-  return { ...builder, atoms }
+  return clearCounterIons({ ...builder, atoms })
 }
 
 /**
@@ -959,7 +1105,7 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
 
   const rings = findAllHeavyRings(builder.atoms, builder.bonds)
   if (rings.length > 0) {
-    return snapCyclicMoleculeToVsepr(builder, rings, fullAdj, bondOrderMap)
+    return clearCounterIons(snapCyclicMoleculeToVsepr(builder, rings, fullAdj, bondOrderMap))
   }
 
   const root = builder.centralAtom
@@ -1126,14 +1272,14 @@ export function snapWholeMoleculeToVsepr(builder: BuilderState): BuilderState {
     placeIonicPartners(u, orientedLigands.slice(0, neighbors.length), orientedLps)
   }
 
-  return {
+  return clearCounterIons({
     ...builder,
     atoms: builder.atoms.map((a, i) => ({
       ...a,
       position: positions[i],
       lonePairDirs: lonePairDirsByAtom[i],
     })),
-  }
+  })
 }
 
 /**
