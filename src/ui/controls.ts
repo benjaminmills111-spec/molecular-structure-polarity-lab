@@ -137,7 +137,7 @@ export function imfTypeExplanation(type: string): { title: string; body: string 
 }
 
 const IMF_STRENGTH_TITLE =
-  'Estimated attraction: London dispersion grows with the number of electrons, dipole–dipole with each molecule’s dipole moment, hydrogen bonds add the most, and all of it weakens with distance.'
+  'Estimated attraction: London dispersion grows with the number of electrons, dipole–dipole with each molecule’s dipole moment and how the dipoles line up, hydrogen bonds add the most when H points at a lone pair, and all of it weakens with distance.'
 
 const IMF_METER_CELLS = 20
 
@@ -445,6 +445,11 @@ function customPolarityExplain(
   if (ends[0] === 'H') ends.reverse()
   const order = resolved.bonds[top.bondIndex]?.order ?? 1
   const bond = `${top.deltaEN < 0.5 ? 'slightly ' : ''}polar ${ends.join(order === 3 ? '≡' : order === 2 ? '=' : '–')}`
+  if (resolved.bonds.length === 1) {
+    return polarity.isPolar
+      ? `The ${bond} bond in ${formula} gives the molecule a net dipole, so it’s polar.`
+      : `The ${bond} bond in ${formula} is too slight to make the molecule polar.`
+  }
   const hub = def.centralAtom
   const singleCenter = resolved.bonds.every((b) => b.a === hub || b.b === hub)
   const geo = def.molecularGeometry

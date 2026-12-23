@@ -145,7 +145,7 @@ export const MOLECULES: MoleculeDef[] = [
       { element: 'O', position: [0.605, 0, 0], lonePairs: 2 },
     ],
     bonds: [{ a: 0, b: 1, order: 2 }],
-    notes: 'A double bond is shorter and stronger than a single O–O bond.',
+    notes: 'Both oxygen atoms are the same, so they share electrons equally and O₂ is nonpolar.',
   },
   {
     id: 'hcl',
@@ -221,7 +221,7 @@ export const MOLECULES: MoleculeDef[] = [
       { a: 1, b: 0, order: 1 },
       { a: 1, b: 2, order: 1 },
     ],
-    notes: 'Two electron domains give a linear electron and molecular geometry.',
+    notes: 'Polar Be–Cl bonds cancel in a straight line, so BeCl₂ is nonpolar overall.',
   },
   {
     id: 'bf3',
@@ -375,7 +375,7 @@ export const MOLECULES: MoleculeDef[] = [
       { a: 0, b: 4, order: 1 },
       { a: 0, b: 5, order: 1 },
     ],
-    notes: 'Five electron domains: three equatorial (120°) and two axial (90°).',
+    notes: 'Five identical P–Cl bonds cancel in a trigonal bipyramid, so PCl₅ is nonpolar.',
   },
   {
     id: 'sf6',

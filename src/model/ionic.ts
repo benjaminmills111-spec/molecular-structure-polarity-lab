@@ -1,5 +1,5 @@
 import { ELEMENTS } from '../data/elements'
-import { ionChargeOptions, isDimerCharge } from '../data/ionCharges'
+import { defaultIonCharge, ionChargeOptions, isDimerCharge } from '../data/ionCharges'
 import { formatFormalChargeSuper, valenceElectrons } from './formalCharge'
 
 export interface IonBondLike {
@@ -25,19 +25,50 @@ export function isNonmetal(element: string): boolean {
   return /nonmetal/.test(ELEMENTS[element]?.category ?? '')
 }
 
+function chosenCharge(atom: IonAtomLike): number | undefined {
+  return atom.ionCharge ?? defaultIonCharge(atom.element)
+}
+
+/**
+ * Molecular metal bonds. Beryllium, aluminum, and gallium share electrons
+ * with hydrogen and the halogens (BeCl₂, AlCl₃, GaCl₃, BeH₂). Tin(IV) and
+ * titanium(IV) share electrons with hydrogen, chlorine, bromine, and iodine
+ * (SnCl₄, TiCl₄). Mercury(II) shares electrons with chlorine, bromine, and
+ * iodine (HgCl₂). Oxides, fluorides of Sn/Ti/Hg, SnCl₂, and mercury(I)
+ * chloride stay ionic.
+ */
+function keepsCovalentMetalBond(metal: IonAtomLike, other: string): boolean {
+  const el = metal.element
+  const halogen = ELEMENTS[other]?.group === 17
+  if (el === 'Be' || el === 'Al' || el === 'Ga') return other === 'H' || halogen
+  const charge = chosenCharge(metal)
+  if ((el === 'Sn' || el === 'Ti') && charge === 4) {
+    return other === 'H' || other === 'Cl' || other === 'Br' || other === 'I'
+  }
+  if (el === 'Hg' && charge === 2) return other === 'Cl' || other === 'Br' || other === 'I'
+  return false
+}
+
+function atomsFormIonicPair(a: IonAtomLike, b: IonAtomLike): boolean {
+  if (keepsCovalentMetalBond(a, b.element) || keepsCovalentMetalBond(b, a.element)) return false
+  const enA = ELEMENTS[a.element]?.en ?? 0
+  const enB = ELEMENTS[b.element]?.en ?? 0
+  if (enA <= 0 || enB <= 0) return false
+  if (isMetal(a.element) && isNonmetal(b.element)) return enA < enB
+  if (isMetal(b.element) && isNonmetal(a.element)) return enB < enA
+  return false
+}
+
 /**
  * Ionic when a metal bonds to a nonmetal and the metal is the less
- * electronegative partner (NaCl, NaI, MgS, FeCl₃, NaH). Metalloids stay
- * covalent (BF₃, SiF₄). Uses each element's intrinsic EN (ignores per-atom
- * EN overrides).
+ * electronegative partner (NaCl, NaI, MgS, FeCl₃, NaH, BeO, Al₂O₃).
+ * Metalloids stay covalent (BF₃, SiF₄). Beryllium, aluminum, and gallium
+ * stay covalent with hydrogen and the halogens (BeCl₂, AlCl₃, GaCl₃).
+ * Uses each element's intrinsic EN (ignores per-atom EN overrides).
+ * Charge-dependent cases use the metal's default charge when none is set.
  */
 export function isIonicPair(elA: string, elB: string): boolean {
-  const enA = ELEMENTS[elA]?.en ?? 0
-  const enB = ELEMENTS[elB]?.en ?? 0
-  if (enA <= 0 || enB <= 0) return false
-  if (isMetal(elA) && isNonmetal(elB)) return enA < enB
-  if (isMetal(elB) && isNonmetal(elA)) return enB < enA
-  return false
+  return atomsFormIonicPair({ element: elA }, { element: elB })
 }
 
 /** Single bonds to H or C that make N/P an -onium (NH₄⁺, CH₃NH₃⁺) or O/S an -onium (H₃O⁺). */
@@ -92,7 +123,7 @@ export function ionicCation(
   const ea = atoms[bond.a]?.element
   const eb = atoms[bond.b]?.element
   if (!ea || !eb) return null
-  if (isIonicPair(ea, eb)) {
+  if (atomsFormIonicPair(atoms[bond.a], atoms[bond.b])) {
     return (ELEMENTS[ea]?.en ?? 0) < (ELEMENTS[eb]?.en ?? 0) ? bond.a : bond.b
   }
   if (bond.order !== 1) return null

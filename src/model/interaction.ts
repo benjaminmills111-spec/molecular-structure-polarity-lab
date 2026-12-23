@@ -14,6 +14,8 @@ export interface HydrogenBond {
   hPos: Vec3
   /** World-space position (Å) of the acceptor N/O/F atom */
   acceptorPos: Vec3
+  /** World-space position (Å) of the N/O/F atom bonded to the donor H */
+  donorPos: Vec3
   /** Distance H···Acceptor in Å */
   distance: number
   donorElement: string
@@ -37,7 +39,7 @@ export interface InteractionResult {
   basePolarB: boolean
   /** 0 far apart → 1 touching; drives the cloud warping */
   strength: number
-  /** 0 → 1 estimated attraction: the forces present (size, dipoles, H-bonds) scaled by distance */
+  /** 0 → 1 estimated attraction: the forces present (size, dipoles, alignment, H-bonds) scaled by distance */
   attraction: number
   /** Plain-language attraction for the inspector */
   strengthLabel: 'None' | 'Weak' | 'Moderate' | 'Strong'
@@ -334,9 +336,19 @@ export function computeInteraction(
   const warpB = meanWarp(cloudShiftB)
 
   const hydrogenBonds = detectHydrogenBonds(molA, worldA, molB, worldB)
+  const axis = intermolecularAxis(placeA, placeB)
 
   const attractionK =
-    contactAttraction(molA, molB, basePolA, basePolB, hydrogenBonds.length > 0) * strengthCurve
+    contactAttraction(
+      molA,
+      molB,
+      basePolA,
+      basePolB,
+      placeA,
+      placeB,
+      axis,
+      hydrogenBonds,
+    ) * strengthCurve
   const strengthLabel: InteractionResult['strengthLabel'] =
     attractionK < ATTRACTION_NONE
       ? 'None'
@@ -450,25 +462,129 @@ function cloudPolarizability(mol: ResolvedMolecule): number {
 
 /**
  * London dispersion grows with electron count (polarizability); dipole–dipole
- * with both net dipoles; induction when only one partner is polar; plus a
- * hydrogen-bond bonus when one forms.
+ * with both net dipoles and how those dipoles line up; induction when only one
+ * partner is polar and its dipole points toward the neighbor; plus a
+ * hydrogen-bond bonus when H points at a nearby lone pair.
  */
 function contactAttraction(
   molA: ResolvedMolecule,
   molB: ResolvedMolecule,
   polA: PolarityResult,
   polB: PolarityResult,
-  hydrogenBonded: boolean,
+  placeA: WorldPlacement,
+  placeB: WorldPlacement,
+  axis: Vec3,
+  hydrogenBonds: HydrogenBond[],
 ): number {
   const nA = electronCount(molA)
   const nB = electronCount(molB)
   const muA = dipoleDebye(molA, polA)
   const muB = dipoleDebye(molB, polB)
   let k = DISPERSION_K * (nA * nB) ** 0.3
-  if (muA > 0 && muB > 0) k += DIPOLE_K * muA * muB
-  else k += INDUCTION_K * (muA ** 2 * nB ** 0.6 + muB ** 2 * nA ** 0.6)
-  if (hydrogenBonded) k += HBOND_K
+  const hbondQuality = hydrogenBonds.length ? bestHydrogenBondQuality(hydrogenBonds) : 0
+  if (muA > 0 && muB > 0) {
+    // A well-aimed H···lone-pair contact is already a favorable polar alignment,
+    // even when the net dipoles are not head-to-tail.
+    const align = Math.max(
+      dipoleAlignment(polA, placeA, polB, placeB, axis),
+      hbondQuality,
+    )
+    k += DIPOLE_K * muA * muB * align
+  } else {
+    const induction = INDUCTION_K * (muA ** 2 * nB ** 0.6 + muB ** 2 * nA ** 0.6)
+    const polar = muA > 0 ? { pol: polA, place: placeA } : { pol: polB, place: placeB }
+    k += induction * inducedAlignment(polar.pol, polar.place, axis, muA > 0)
+  }
+  if (hydrogenBonds.length) k += HBOND_K * hbondQuality
   return k
+}
+
+/** Unit vector from molecule A toward molecule B. Falls back to +X if they overlap. */
+function intermolecularAxis(placeA: WorldPlacement, placeB: WorldPlacement): Vec3 {
+  const dx = placeB.offset[0] - placeA.offset[0]
+  const dy = placeB.offset[1] - placeA.offset[1]
+  const dz = placeB.offset[2] - placeA.offset[2]
+  const len = Math.hypot(dx, dy, dz)
+  if (len < 1e-6) return [1, 0, 0]
+  return [dx / len, dy / len, dz / len]
+}
+
+function worldDipole(pol: PolarityResult, place: WorldPlacement): Vec3 | null {
+  const world = rotateLocal(pol.netDipole, place.rotation)
+  const len = Math.hypot(world[0], world[1], world[2])
+  if (len < 1e-6) return null
+  return [world[0] / len, world[1] / len, world[2] / len]
+}
+
+function dot3(a: Vec3, b: Vec3): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/**
+ * Modest orientation factor for dipole–dipole attraction. Head-to-tail
+ * alignment keeps the full dipole term; a poor alignment keeps most of it.
+ * Uses the teaching dipole direction (δ+ toward δ−); flipping both ends
+ * leaves the angle factor unchanged.
+ */
+function dipoleAlignment(
+  polA: PolarityResult,
+  placeA: WorldPlacement,
+  polB: PolarityResult,
+  placeB: WorldPlacement,
+  axis: Vec3,
+): number {
+  const uA = worldDipole(polA, placeA)
+  const uB = worldDipole(polB, placeB)
+  if (!uA || !uB) return 1
+  const keesom = dot3(uA, uB) - 3 * dot3(uA, axis) * dot3(uB, axis)
+  const favor = Math.max(0, Math.min(1, (2 - keesom) / 4))
+  return 0.72 + 0.28 * favor
+}
+
+/**
+ * A permanent dipole induces a stronger attraction when its axis points at the
+ * neighbor than when it lies sideways. (1 + 3 cos²θ) ranges from 1 to 4.
+ */
+function inducedAlignment(
+  pol: PolarityResult,
+  place: WorldPlacement,
+  axisFromAToB: Vec3,
+  polarIsA: boolean,
+): number {
+  const dipole = worldDipole(pol, place)
+  if (!dipole) return 1
+  const axis: Vec3 = polarIsA
+    ? axisFromAToB
+    : [-axisFromAToB[0], -axisFromAToB[1], -axisFromAToB[2]]
+  const cos = dot3(dipole, axis)
+  const axial = (1 + 3 * cos * cos) / 4
+  return 0.84 + 0.16 * axial
+}
+
+/** Closer, straighter H···acceptor contacts count for more of the hydrogen-bond bonus. */
+function bestHydrogenBondQuality(bonds: HydrogenBond[]): number {
+  let best = 0
+  for (const bond of bonds) {
+    const dist =
+      bond.distance <= 2.6
+        ? 1
+        : Math.max(0, Math.min(1, (HBOND_MAX_DIST - bond.distance) / (HBOND_MAX_DIST - 2.6)))
+    const hx = bond.donorPos[0] - bond.hPos[0]
+    const hy = bond.donorPos[1] - bond.hPos[1]
+    const hz = bond.donorPos[2] - bond.hPos[2]
+    const ax = bond.acceptorPos[0] - bond.hPos[0]
+    const ay = bond.acceptorPos[1] - bond.hPos[1]
+    const az = bond.acceptorPos[2] - bond.hPos[2]
+    const hLen = Math.hypot(hx, hy, hz) || 1
+    const aLen = Math.hypot(ax, ay, az) || 1
+    const cos = (hx * ax + hy * ay + hz * az) / (hLen * aLen)
+    // 180° is linear (cos = −1). Fade out below about 110°.
+    const angle = Math.max(0, Math.min(1, (-cos - 0.35) / 0.65))
+    best = Math.max(best, dist * angle)
+  }
+  // A detected hydrogen bond keeps most of its bonus; a closer, straighter
+  // contact adds the rest.
+  return 0.72 + 0.28 * best
 }
 
 const HBOND_ELEMENTS = new Set(['N', 'O', 'F'])
@@ -497,17 +613,19 @@ function detectHydrogenBonds(
       if (hAtom.element !== 'H') continue
       // Find the heavy atom covalently bonded to this H
       let donorEl: string | null = null
+      let donorIndex = -1
       for (const b of donorMol.bonds) {
         const other = b.a === hAtom.index ? b.b : b.b === hAtom.index ? b.a : -1
         if (other >= 0) {
           const el = donorMol.atoms[other]?.element
           if (el && HBOND_ELEMENTS.has(el)) {
             donorEl = el
+            donorIndex = other
             break
           }
         }
       }
-      if (!donorEl) continue
+      if (!donorEl || donorIndex < 0) continue
 
       const hp = donorWorld[i]
       for (let j = 0; j < accMol.atoms.length; j++) {
@@ -519,6 +637,7 @@ function detectHydrogenBonds(
           found.push({
             hPos: hp,
             acceptorPos: ap,
+            donorPos: donorWorld[donorIndex],
             distance: Math.round(d * 100) / 100,
             donorElement: donorEl,
             acceptorElement: acc.element,
